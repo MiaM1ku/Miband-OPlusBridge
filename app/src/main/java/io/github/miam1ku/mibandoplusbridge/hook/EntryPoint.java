@@ -214,91 +214,152 @@ public final class EntryPoint extends XposedModule {
         HookRuntime.log(line);
     }
 
-    /** Hook status that survives into the exported debug bundle, not only the framework log. */
-    private static void probe(Context context, String line) {
+    /** Hook errors and compact process summary that survive into the exported debug bundle. */
+    private static void probeTrace(Context context, String line) {
         HookRuntime.log(line);
         io.github.miam1ku.mibandoplusbridge.hook.OHealthDeviceHook.traceLine(context, line);
     }
 
+    static boolean isMainHealthProcess(String process) {
+        return HEALTH_PACKAGE.equals(process);
+    }
+
+    static boolean isTransportHealthProcess(String process) {
+        return (HEALTH_PACKAGE + ":transport").equals(process);
+    }
+
+    static boolean isSportDaemonProcess(String process) {
+        return process != null && process.endsWith(":SportDaemonService");
+    }
+
+    static String healthSummary(String process, int installedCount, int failedCount) {
+        String name = process == null || process.isBlank() ? "unknown" : process;
+        return "OHEALTH_HOOKS_READY process=" + name + " ok=" + installedCount + " fail=" + failedCount;
+    }
+
     private static void installHealth(Context context, ClassLoader loader) {
         if (context == null || !healthInstalled.compareAndSet(false, true)) return;
-        probe(context, "OHEALTH_HOOKS_BEGIN");
-        try {
-            OHealthWeatherHook.install(context, loader);
-            probe(context, "OHEALTH_WEATHER_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "HOST_VERSION_UNSUPPORTED_OHEALTH");
-        }
-        try {
-            OHealthDeviceHook.install(context, loader);
-            probe(context, "OHEALTH_DEVICE_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_DEVICE_HOOK_UNAVAILABLE");
-        }
-        try {
-            OHealthFindPhoneHook.install(context, loader);
-            probe(context, "OHEALTH_FIND_PHONE_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_FIND_PHONE_HOOK_UNAVAILABLE");
-        }
-        try {
-            OHealthMusicHook.install(context, loader);
-            probe(context, "OHEALTH_MUSIC_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_MUSIC_HOOK_UNAVAILABLE");
-        }
         String process = Application.getProcessName();
-        if (process != null && process.endsWith(":SportDaemonService")) {
+        boolean main = isMainHealthProcess(process);
+        boolean transport = isTransportHealthProcess(process);
+        boolean sportDaemon = isSportDaemonProcess(process);
+        probe("OHEALTH_HOOKS_BEGIN process=" + process);
+        int ok = 0;
+        int fail = 0;
+        if (main) {
+            try {
+                OHealthWeatherHook.install(context, loader);
+                probe("OHEALTH_WEATHER_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "HOST_VERSION_UNSUPPORTED_OHEALTH");
+                fail++;
+            }
+        }
+        if (main || transport) {
+            try {
+                OHealthDeviceHook.install(context, loader);
+                probe("OHEALTH_DEVICE_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_DEVICE_HOOK_UNAVAILABLE");
+                fail++;
+            }
+        }
+        if (main) {
+            try {
+                OHealthFindPhoneHook.install(context, loader);
+                probe("OHEALTH_FIND_PHONE_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_FIND_PHONE_HOOK_UNAVAILABLE");
+                fail++;
+            }
+        }
+        if (main || transport) {
+            try {
+                OHealthMusicHook.install(context, loader);
+                probe("OHEALTH_MUSIC_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_MUSIC_HOOK_UNAVAILABLE");
+                fail++;
+            }
+        }
+        if (sportDaemon) {
             try {
                 installSleepRowDelete(context, loader);
                 installSleepStatReplace(loader);
-                probe(context, "OHEALTH_SLEEP_DELETE_HOOKED");
+                probe("OHEALTH_SLEEP_DELETE_HOOKED");
+                ok++;
             } catch (Throwable incompatible) {
-                probe(context, "OHEALTH_SLEEP_DELETE_HOOK_UNAVAILABLE "
+                probeTrace(context, "OHEALTH_SLEEP_DELETE_HOOK_UNAVAILABLE "
                         + incompatible.getClass().getSimpleName());
+                fail++;
+            }
+            try {
+                OHealthStepAggregateHook.install(context, loader);
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_STEP_AUDIT_HOOK_UNAVAILABLE " + incompatible.getClass().getSimpleName());
+                fail++;
+            }
+        }
+        if (main) {
+            try {
+                OHealthHealthImportHook.install(context, loader);
+                probe("OHEALTH_IMPORT_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_IMPORT_HOOK_UNAVAILABLE");
+                fail++;
             }
         }
         try {
-            OHealthStepAggregateHook.install(context, loader);
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_STEP_AUDIT_HOOK_UNAVAILABLE " + incompatible.getClass().getSimpleName());
-        }
-        try {
-            OHealthHealthImportHook.install(context, loader);
-            probe(context, "OHEALTH_IMPORT_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_IMPORT_HOOK_UNAVAILABLE");
-        }
-        try {
             OHealthLockCardHook.install(context, loader);
-            probe(context, "OHEALTH_LOCK_CARD_HOOK_INSTALLED");
+            probe("OHEALTH_LOCK_CARD_HOOK_INSTALLED");
+            ok++;
         } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_LOCK_CARD_HOOK_UNAVAILABLE");
+            probeTrace(context, "OHEALTH_LOCK_CARD_HOOK_UNAVAILABLE");
+            fail++;
         }
-        try {
-            OHealthSleepHook.install(context, loader);
-            probe(context, "OHEALTH_SLEEP_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_SLEEP_HOOK_UNAVAILABLE");
+        if (main) {
+            try {
+                OHealthSleepHook.install(context, loader);
+                probe("OHEALTH_SLEEP_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_SLEEP_HOOK_UNAVAILABLE");
+                fail++;
+            }
+            try {
+                OHealthHomeMetricHook.install(context, loader);
+                probe("OHEALTH_HOME_METRIC_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_HOME_METRIC_HOOK_UNAVAILABLE");
+                fail++;
+            }
         }
-        try {
-            OHealthHomeMetricHook.install(context, loader);
-            probe(context, "OHEALTH_HOME_METRIC_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_HOME_METRIC_HOOK_UNAVAILABLE");
+        if (main || transport) {
+            try {
+                OHealthNotificationAccessHook.install(context, loader);
+                probe("OHEALTH_NOTIFICATION_ACCESS_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_NOTIFICATION_ACCESS_HOOK_UNAVAILABLE");
+                fail++;
+            }
+            try {
+                OHealthDndHook.install(context);
+                probe("OHEALTH_DND_HOOK_INSTALLED");
+                ok++;
+            } catch (Throwable incompatible) {
+                probeTrace(context, "OHEALTH_DND_HOOK_UNAVAILABLE");
+                fail++;
+            }
         }
-        try {
-            OHealthNotificationAccessHook.install(context, loader);
-            probe(context, "OHEALTH_NOTIFICATION_ACCESS_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_NOTIFICATION_ACCESS_HOOK_UNAVAILABLE");
-        }
-        try {
-            OHealthDndHook.install(context);
-            probe(context, "OHEALTH_DND_HOOK_INSTALLED");
-        } catch (Throwable incompatible) {
-            probe(context, "OHEALTH_DND_HOOK_UNAVAILABLE");
-        }
+        probeTrace(context, healthSummary(process, ok, fail));
     }
 
     /**

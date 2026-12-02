@@ -24,6 +24,7 @@ public final class OHealthHomeMetricHook {
     private static final String CARD_PREFIX = "com.heytap.health.main.card.";
     private static final WeakHashMap<Object, Boolean> CARDS = new WeakHashMap<>();
     private static volatile boolean renamedBuild;
+    private static boolean installed;
     private static Handler main;
     private static boolean reloadPosted;
     private static final XC_MethodHook BIND = new XC_MethodHook() {
@@ -42,8 +43,13 @@ public final class OHealthHomeMetricHook {
 
     private OHealthHomeMetricHook() {}
 
+    static boolean shouldInstall(String packageName, String processName) {
+        return HOST.equals(packageName) && HOST.equals(processName);
+    }
+
     public static synchronized void install(Context supplied, ClassLoader loader) {
-        if (supplied == null || !HOST.equals(supplied.getPackageName())) return;
+        if (installed || supplied == null
+                || !shouldInstall(supplied.getPackageName(), android.app.Application.getProcessName())) return;
         Class<?> base;
         boolean renamed = false;
         try {
@@ -85,6 +91,7 @@ public final class OHealthHomeMetricHook {
                 HookRuntime.log("OHEALTH_HOME_RELOAD_HOOK_FAIL");
             }
         }
+        installed = true;
     }
 
     /** One main-thread pass. A second call while that pass is queued waits for the same pass. */

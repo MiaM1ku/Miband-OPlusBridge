@@ -46,34 +46,53 @@ public final class OHealthDeviceHook {
     private static final ThreadLocal<Boolean> APPENDING = ThreadLocal.withInitial(() -> false);
     private static final ThreadLocal<Boolean> REFRESHING = ThreadLocal.withInitial(() -> false);
 
+    enum ProcessScope { MAIN, TRANSPORT, NONE }
+
+    static ProcessScope processScope(String packageName, String processName) {
+        if (!HOST.equals(packageName)) return ProcessScope.NONE;
+        if (HOST.equals(processName)) return ProcessScope.MAIN;
+        if ((HOST + ":transport").equals(processName)) return ProcessScope.TRANSPORT;
+        return ProcessScope.NONE;
+    }
+
     private OHealthDeviceHook() {}
     private static Context hostContext;
     public static void install(Context context, ClassLoader loader) throws Exception {
+        if (context == null) return;
         hostContext = context.getApplicationContext();
         // Application.attach runs before ActivityThread publishes the Application instance.
         if (hostContext == null) hostContext = context;
-        if (!HOST.equals(context.getPackageName())) return;
+        ProcessScope scope = processScope(context.getPackageName(), android.app.Application.getProcessName());
+        if (scope == ProcessScope.NONE) return;
         main = HookRuntime.main();
-        resolveHost(loader);
-        attempt("OHEALTH_DEVICE_LIST_HOOK_UNAVAILABLE", () -> hookDeviceList(loader));
-        attempt("OHEALTH_DEVICE_REFRESH_HOOK_UNAVAILABLE", () -> hookRefreshView(loader));
-        attempt("OHEALTH_DEVICE_DISABLE_HOOK_UNAVAILABLE", () -> hookDisableCheck(loader));
-        attempt("OHEALTH_DEVICE_CONNECT_HOOK_UNAVAILABLE", () -> hookConnect(loader));
-        attempt("OHEALTH_DEVICE_RESET_HOOK_UNAVAILABLE", () -> hookResetSelection(loader));
-        attempt("OHEALTH_RECONNECT_HOOK_UNAVAILABLE", () -> hookRetryConnect(loader));
-        attempt("OHEALTH_DEVICE_PAGES_UNAVAILABLE", () -> installDevicePages(loader));
-        installNativePanel(loader);
-        installEmptyCloudCleanup(loader);
-        installDeviceImage(loader);
-        observeSnapshots(loader);
-        guardBandBond(loader);
+        if (scope == ProcessScope.MAIN) {
+            resolveHost(loader);
+            attempt("OHEALTH_DEVICE_LIST_HOOK_UNAVAILABLE", () -> hookDeviceList(loader));
+            attempt("OHEALTH_DEVICE_REFRESH_HOOK_UNAVAILABLE", () -> hookRefreshView(loader));
+            attempt("OHEALTH_DEVICE_DISABLE_HOOK_UNAVAILABLE", () -> hookDisableCheck(loader));
+            attempt("OHEALTH_DEVICE_CONNECT_HOOK_UNAVAILABLE", () -> hookConnect(loader));
+            attempt("OHEALTH_DEVICE_RESET_HOOK_UNAVAILABLE", () -> hookResetSelection(loader));
+            attempt("OHEALTH_RECONNECT_HOOK_UNAVAILABLE", () -> hookRetryConnect(loader));
+            attempt("OHEALTH_DEVICE_PAGES_UNAVAILABLE", () -> installDevicePages(loader));
+            installNativePanel(loader);
+            installEmptyCloudCleanup(loader);
+            installDeviceImage(loader);
+            observeSnapshots(loader, true);
+            guardBandBond(loader);
+        } else {
+            attempt("OHEALTH_RECONNECT_HOOK_UNAVAILABLE", () -> hookRetryConnect(loader));
+            installHostNotifications(loader, false);
+            installTransportExtras(loader);
+            observeSnapshots(loader, false);
+            guardBandBond(loader);
+        }
     }
 
     /** One optional hook. A missing anchor lands in the framework log and in the exported debug bundle. */
     private static void attempt(String token, HookRuntime.ThrowingRunnable body) {
         try {
             body.run();
-            trace(token.replace("_UNAVAILABLE", "_INSTALLED"));
+            HookRuntime.log(token.replace("_UNAVAILABLE", "_INSTALLED"));
         } catch (Throwable failure) {
             HookRuntime.log(token, failure);
             trace(token + " " + failure.getClass().getSimpleName());
@@ -111,7 +130,6 @@ public final class OHealthDeviceHook {
                     + " connect=" + (connectMethod == null ? "-" : connectMethod.getName())
                     + " reset=" + (resetMethod == null ? "-" : resetMethod.getName());
             HookRuntime.log(anchors);
-            trace(anchors);
         } catch (Throwable failure) {
             HookRuntime.log("OHEALTH_DEVICE_RESOLVE_FAILED " + failure.getClass().getSimpleName());
             trace("OHEALTH_DEVICE_RESOLVE_FAILED " + failure.getClass().getSimpleName());
@@ -405,11 +423,11 @@ public final class OHealthDeviceHook {
                             threeD.setAccessible(true);
                             threeD.setBoolean(param.args[0], false);
                         } catch (Throwable ignored) { }
-                        trace("OHEALTH_DEVICE_IMAGE_PAGE");
+                        HookRuntime.log("OHEALTH_DEVICE_IMAGE_PAGE");
                     } catch (Throwable ignored) { }
                 }
             });
-            trace("OHEALTH_DEVICE_IMAGE_PAGE_INSTALLED " + method.getName());
+            HookRuntime.log("OHEALTH_DEVICE_IMAGE_PAGE_INSTALLED " + method.getName());
             return;
         }
         throw new NoSuchMethodException("PAGE_IMAGE");
@@ -442,7 +460,7 @@ public final class OHealthDeviceHook {
             }
         }
         if (hooked == 0) throw new NoSuchMethodException("WATCH_RENDER");
-        trace("OHEALTH_DEVICE_IMAGE_RENDER_INSTALLED hooks=" + hooked);
+        HookRuntime.log("OHEALTH_DEVICE_IMAGE_RENDER_INSTALLED hooks=" + hooked);
     }
 
     /** Any mac/id string the details page holds for this device means the page is ours. */
@@ -526,7 +544,7 @@ public final class OHealthDeviceHook {
                 XposedHelpers.callMethod(watch, "setFaceViewVisibility", android.view.View.GONE);
             } catch (Throwable ignored) { }
             clearFaceLayers(watch);
-            trace("OHEALTH_DEVICE_IMAGE_APPLIED");
+            HookRuntime.log("OHEALTH_DEVICE_IMAGE_APPLIED");
             try {
                 Object video = XposedHelpers.getObjectField(watch, "mFlVideoLayout");
                 if (video instanceof android.view.View view) view.setVisibility(android.view.View.GONE);
@@ -668,12 +686,16 @@ public final class OHealthDeviceHook {
         }
     }
 
-    private static void observeSnapshots(ClassLoader loader) {
+    private static void observeSnapshots(ClassLoader loader, boolean mainProcess) {
         HandlerThread thread = HookRuntime.thread("OplusBandDeviceSnapshot");
         worker = new Handler(thread.getLooper());
         Runnable[] refresh = new Runnable[1];
         refresh[0] = () -> {
             Bundle result = fromProvider();
+            if (result != null) {
+                liveSnapshotMissAtMs = result.getBoolean("registered", false)
+                        ? -1L : android.os.SystemClock.elapsedRealtime();
+            }
             main.post(() -> {
                 Bundle previous = snapshot;
                 if (result != null) {
@@ -683,10 +705,12 @@ public final class OHealthDeviceHook {
                     offline.putBoolean("connected", false);
                     snapshot = offline;
                 }
-                for (Object controller : liveControllers()) {
-                    project(controller, loader, previous, true);
+                if (mainProcess) {
+                    for (Object controller : liveControllers()) {
+                        project(controller, loader, previous, true);
+                    }
+                    worker.post(() -> dropDuplicateSpaceCard(loader));
                 }
-                worker.post(() -> dropDuplicateSpaceCard(loader));
             });
             // The first provider call often races process start. A miss used to leave the device tab empty.
             boolean giveUp = result == null && snapshotAttempts >= 14;
@@ -1074,7 +1098,6 @@ public final class OHealthDeviceHook {
         if (renamed) {
             items = scannedWearableNames();
             HookRuntime.log("OHEALTH_WEARABLE_SCAN class=" + items.size());
-            trace("OHEALTH_WEARABLE_SCAN class=" + items.size());
             if (items.isEmpty()) {
                 items = new ArrayList<>();
                 for (String name : HIDE_ITEMS) items.add(WEARABLE_ITEM + name);
@@ -1099,7 +1122,7 @@ public final class OHealthDeviceHook {
             final List<String> rowNames = items;
             attempt("OHEALTH_DEVICE_ROW_FILTER_UNAVAILABLE", () -> hookRowTypes(loader, rowNames));
         }
-        installHostNotifications(loader);
+        installHostNotifications(loader, true);
         installNotifyExtras(loader);
     }
 
@@ -1211,7 +1234,7 @@ public final class OHealthDeviceHook {
                             if (!selectedBand(param.thisObject)) return;
                             XposedHelpers.callMethod(param.thisObject, "f");
                             param.setResult(null);
-                            trace("OHEALTH_DEVICE_ROW_REMOVED type=" + id);
+                            HookRuntime.log("OHEALTH_DEVICE_ROW_REMOVED type=" + id);
                         } catch (Throwable ignored) { }
                     }
                 });
@@ -1222,7 +1245,6 @@ public final class OHealthDeviceHook {
         }
         if (hooked == 0) throw new NoSuchMethodException("ROW_BIND");
         HookRuntime.log("OHEALTH_DEVICE_ROW_FILTER hooks=" + hooked);
-        trace("OHEALTH_DEVICE_ROW_FILTER hooks=" + hooked);
     }
 
     /** A hidden row keeps its slot out of the list: zero size and no clicks. */
@@ -1252,7 +1274,7 @@ public final class OHealthDeviceHook {
             }
             item.setMinimumHeight(0);
             item.setPadding(0, 0, 0, 0);
-            trace("OHEALTH_DEVICE_ROW_HIDDEN type=" + type);
+            HookRuntime.log("OHEALTH_DEVICE_ROW_HIDDEN type=" + type);
         } catch (Throwable ignored) { }
     }
 
@@ -1365,6 +1387,40 @@ public final class OHealthDeviceHook {
             HookRuntime.log("OHEALTH_NOTIFY_EXTRA_UNAVAILABLE "
                     + failure.getClass().getSimpleName());
         }
+        try {
+            Class<?> fragment = XposedHelpers.findClass(
+                    "com.heytap.health.watch.notification.impl.ui.NotificationSyncFragment", loader);
+            boolean hasShowScreen = false;
+            for (Method m : fragment.getDeclaredMethods()) {
+                if (m.getName().equals("showScreen")) {
+                    hasShowScreen = true;
+                    break;
+                }
+            }
+            final boolean oldUi = hasShowScreen;
+            XposedBridge.hookAllMethods(fragment, oldUi ? "showScreen" : "f0", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Object vm = XposedHelpers.callMethod(param.thisObject, oldUi ? "getVm" : "Y");
+                        if (!(XposedHelpers.callMethod(vm, oldUi ? "successData" : "B") instanceof java.util.List<?>)) {
+                            HookRuntime.log("OHEALTH_NOTIFY_SCREEN empty");
+                            param.setResult(null);
+                        }
+                    } catch (Throwable failure) {
+                        HookRuntime.log("OHEALTH_NOTIFY_SCREEN "
+                                + failure.getClass().getSimpleName());
+                    }
+                }
+            });
+        } catch (Throwable failure) {
+            HookRuntime.log("OHEALTH_NOTIFY_SCREEN_UNAVAILABLE "
+                    + failure.getClass().getSimpleName());
+        }
+        installTransportExtras(loader);
+    }
+
+    /** Device-manager and notification-ability hooks shared by main UI and {@code :transport}. */
+    private static void installTransportExtras(ClassLoader loader) {
         Class<?> deviceTypeUtil = firstClass(loader, "com.heytap.health.devicemanager.devicetype.DeviceTypeUtil");
         if (deviceTypeUtil != null) {
             try {
@@ -1485,7 +1541,7 @@ public final class OHealthDeviceHook {
                     }
                 }
             });
-            trace("OHEALTH_DM_EXTRAS_INSTALLED renamed=" + renamed);
+            HookRuntime.log("OHEALTH_DM_EXTRAS_INSTALLED renamed=" + renamed);
         } catch (Throwable failure) {
             HookRuntime.log("OHEALTH_BOUND_INFO_UNAVAILABLE "
                     + failure.getClass().getSimpleName());
@@ -1546,35 +1602,6 @@ public final class OHealthDeviceHook {
                             XposedHelpers.findAndHookMethod(abilityBase6117, method, bandFalse));
                 }
             }
-        }
-        try {
-            Class<?> fragment = XposedHelpers.findClass(
-                    "com.heytap.health.watch.notification.impl.ui.NotificationSyncFragment", loader);
-            boolean hasShowScreen = false;
-            for (Method m : fragment.getDeclaredMethods()) {
-                if (m.getName().equals("showScreen")) {
-                    hasShowScreen = true;
-                    break;
-                }
-            }
-            final boolean oldUi = hasShowScreen;
-            XposedBridge.hookAllMethods(fragment, oldUi ? "showScreen" : "f0", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        Object vm = XposedHelpers.callMethod(param.thisObject, oldUi ? "getVm" : "Y");
-                        if (!(XposedHelpers.callMethod(vm, oldUi ? "successData" : "B") instanceof java.util.List<?>)) {
-                            HookRuntime.log("OHEALTH_NOTIFY_SCREEN empty");
-                            param.setResult(null);
-                        }
-                    } catch (Throwable failure) {
-                        HookRuntime.log("OHEALTH_NOTIFY_SCREEN "
-                                + failure.getClass().getSimpleName());
-                    }
-                }
-            });
-        } catch (Throwable failure) {
-            HookRuntime.log("OHEALTH_NOTIFY_SCREEN_UNAVAILABLE "
-                    + failure.getClass().getSimpleName());
         }
         // In 6.11.7 NotificationTransportApisImpl calls jg0.k.j(pkg, checked) whenever isCurrentConnected() is true.
         // Without a real OPPO watch link, jg0.k.j blocks 5s on CountDownLatch and returns false, rejecting the toggle.
@@ -1774,12 +1801,30 @@ public final class OHealthDeviceHook {
         guardDuplicateSpaceCard(loader);
     }
 
+    static final long LIVE_SNAPSHOT_MISS_COOLDOWN_MS = 5_000L;
+    private static final Object LIVE_SNAPSHOT_LOCK = new Object();
+    private static volatile long liveSnapshotMissAtMs = -1L;
+
+    static boolean inLiveSnapshotCooldown(long nowMs, long lastMissMs, long cooldownMs) {
+        return lastMissMs >= 0 && nowMs >= lastMissMs && (nowMs - lastMissMs) < cooldownMs;
+    }
+
     private static Bundle liveSnapshot() {
         Bundle current = display();
         if (current != null) return current;
-        Bundle fresh = fromProvider();
-        if (fresh != null) snapshot = fresh;
-        return display();
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (inLiveSnapshotCooldown(now, liveSnapshotMissAtMs, LIVE_SNAPSHOT_MISS_COOLDOWN_MS)) return null;
+        synchronized (LIVE_SNAPSHOT_LOCK) {
+            current = display();
+            if (current != null) return current;
+            now = android.os.SystemClock.elapsedRealtime();
+            if (inLiveSnapshotCooldown(now, liveSnapshotMissAtMs, LIVE_SNAPSHOT_MISS_COOLDOWN_MS)) return null;
+            Bundle fresh = fromProvider();
+            if (fresh != null) snapshot = fresh;
+            Bundle resolved = display();
+            liveSnapshotMissAtMs = resolved == null ? android.os.SystemClock.elapsedRealtime() : -1L;
+            return resolved;
+        }
     }
 
     private static boolean ourMac(Object mac) {
@@ -2249,7 +2294,7 @@ public final class OHealthDeviceHook {
     }
 
 
-    private static void installHostNotifications(ClassLoader loader) {
+    private static void installHostNotifications(ClassLoader loader, boolean hookToast) {
         try {
             Class<?> bean = XposedHelpers.findClass(
                     "com.heytap.health.watch.notification.HealthNotificationBean", loader);
@@ -2266,7 +2311,6 @@ public final class OHealthDeviceHook {
                     });
             HookRuntime.log("OHEALTH_NOTIFICATION_HOOK process="
                     + android.app.Application.getProcessName());
-            trace("OHEALTH_NOTIFICATION_HOOK process=" + android.app.Application.getProcessName());
             XposedHelpers.findAndHookMethod(center, renamedCenter ? "h" : "onNotificationRemoved", bean,
                     new XC_MethodHook() {
                         @Override protected void afterHookedMethod(MethodHookParam param) {
@@ -2312,20 +2356,22 @@ public final class OHealthDeviceHook {
                         + failure.getClass().getSimpleName());
             }
             installPolicyPush(loader);
-            XC_MethodHook toastHook = new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (param.args.length > 0 && param.args[0] instanceof String text && deferredConnectToast(text)) {
-                        param.setResult(null);
+            if (hookToast) {
+                XC_MethodHook toastHook = new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args.length > 0 && param.args[0] instanceof String text && deferredConnectToast(text)) {
+                            param.setResult(null);
+                        }
                     }
-                }
-            };
-            Class<?> toast = firstClass(loader, "com.heytap.health.base.app.ToastUtil");
-            if (toast != null) {
-                XposedHelpers.findAndHookMethod(toast, "showShort", String.class, toastHook);
-            } else {
-                Class<?> toast6117 = firstClass(loader, "com.heytap.health.base.app.y");
-                if (toast6117 != null) {
-                    XposedHelpers.findAndHookMethod(toast6117, "b", String.class, boolean.class, toastHook);
+                };
+                Class<?> toast = firstClass(loader, "com.heytap.health.base.app.ToastUtil");
+                if (toast != null) {
+                    XposedHelpers.findAndHookMethod(toast, "showShort", String.class, toastHook);
+                } else {
+                    Class<?> toast6117 = firstClass(loader, "com.heytap.health.base.app.y");
+                    if (toast6117 != null) {
+                        XposedHelpers.findAndHookMethod(toast6117, "b", String.class, boolean.class, toastHook);
+                    }
                 }
             }
         } catch (Throwable failure) {
@@ -2892,8 +2938,21 @@ public final class OHealthDeviceHook {
 
     private static final java.util.HashMap<String, long[]> notifyDropSeen = new java.util.HashMap<>();
 
-    /** One line per reason/package/process per minute. The counts keep a repeated drop visible
-     *  without filling the session trace, which otherwise loses the connection events. */
+    static boolean shouldTraceNotifyDrop(String reason) {
+        if (reason == null || reason.isBlank()) return false;
+        String kind = reason.trim();
+        int space = kind.indexOf(' ');
+        if (space >= 0) kind = kind.substring(0, space);
+        return !("screen".equals(kind)
+                || "intercept".equals(kind)
+                || "importance".equals(kind)
+                || "not-forwarded".equals(kind)
+                || "main_switch".equals(kind)
+                || "package".equals(kind));
+    }
+
+    /** One line per reason/package/process per minute. Routine drops stay in the local log; only
+     *  unexpected failure states (such as snapshot/identity errors) cross Binder to the session trace. */
     private static void notifyDrop(String reason, String pkg, String process) {
         String line = reason + "|" + pkg + "|" + process;
         long now = android.os.SystemClock.elapsedRealtime();
@@ -2917,7 +2976,7 @@ public final class OHealthDeviceHook {
                 + " process=" + process
                 + (suppressed > 0 ? " suppressed=" + suppressed : "");
         HookRuntime.log(text);
-        trace(text);
+        if (shouldTraceNotifyDrop(reason)) trace(text);
     }
 
     private static void trace(String line) {

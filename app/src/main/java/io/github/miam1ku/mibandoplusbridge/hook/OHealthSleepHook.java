@@ -49,7 +49,6 @@ public final class OHealthSleepHook {
     private static final String LOAD_6117 = "l60.c";
     private static final String HISTORY = "com.heytap.health.sleep.SleepHistoryActivity";
     private static final String[] COLUMNS = {"recordId", "revision", "record"};
-    private static final Handler MAIN = HookRuntime.main();
     private static final Map<Object, Surface> HOMES = new WeakHashMap<>();
     private static final Map<Object, DaySurface> DAYS = new WeakHashMap<>();
     private static final Map<Object, Navigation> NAVIGATION = new WeakHashMap<>();
@@ -57,6 +56,7 @@ public final class OHealthSleepHook {
     private static final java.util.Set<Object> BINDING = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private static Context context;
     private static ClassLoader loader;
+    private static Handler main;
     private static Handler worker;
     private static Object dateUtils;
     private static boolean dateUtilsRenamed;
@@ -68,16 +68,34 @@ public final class OHealthSleepHook {
     private static boolean installed;
     private static boolean refreshingNavigation;
     private static boolean navigationRenamed;
+    static final long RELOAD_DEBOUNCE_MS = 500L;
+    private static final long CARD_CHECK_DEBOUNCE_MS = 250L;
     private static final Runnable RELOAD = OHealthSleepHook::load;
+    private static final Runnable CHECK_CARD = OHealthSleepHook::checkCardChange;
 
     private OHealthSleepHook() {}
 
+    static boolean shouldInstall(String packageName, String processName) {
+        return HOST.equals(packageName) && HOST.equals(processName);
+    }
+
+    static boolean shouldReloadOnCardChange(boolean cachedReady, String cachedDevice,
+            boolean currentRegistered, String currentDevice) {
+        if (cachedReady != currentRegistered) return true;
+        if (!currentRegistered) return false;
+        String prev = cachedDevice == null ? "" : cachedDevice;
+        String next = currentDevice == null ? "" : currentDevice;
+        return !prev.equals(next);
+    }
+
     public static synchronized void install(Context supplied, ClassLoader hostLoader) throws Exception {
         if (installed) return;
-        if (!HOST.equals(supplied.getPackageName())) return;
+        if (supplied == null
+                || !shouldInstall(supplied.getPackageName(), android.app.Application.getProcessName())) return;
         Context app = supplied.getApplicationContext();
         context = app == null ? supplied : app;
         loader = hostLoader;
+        main = HookRuntime.main();
         dateUtils = singletonOrNull("com.heytap.health.healthbase.util.HealthDateUtils", "INSTANCE");
         if (dateUtils == null) {
             dateUtils = singletonOrNull("com.heytap.health.healthbase.util.e", "INSTANCE");
@@ -104,7 +122,7 @@ public final class OHealthSleepHook {
         }
         XC_MethodHook selection = new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam p) {
-                MAIN.post(OHealthSleepHook::renderAll);
+                postRender();
             }
         };
         if (manager != null) {
@@ -117,15 +135,18 @@ public final class OHealthSleepHook {
                 }
             }
         }
-        ContentObserver observer = new ContentObserver(worker) {
+        ContentObserver recordsObserver = new ContentObserver(worker) {
             @Override public void onChange(boolean selfChange) {
-                cache = Cache.empty();
-                MAIN.post(OHealthSleepHook::renderAll);
                 requestLoad();
             }
         };
-        HookRuntime.observe(context.getContentResolver(), HealthQueueProvider.RECORDS_URI, true, observer);
-        HookRuntime.observe(context.getContentResolver(), DeviceCardProvider.URI, false, observer);
+        ContentObserver cardObserver = new ContentObserver(worker) {
+            @Override public void onChange(boolean selfChange) {
+                scheduleCardCheck();
+            }
+        };
+        HookRuntime.observe(context.getContentResolver(), HealthQueueProvider.RECORDS_URI, true, recordsObserver);
+        HookRuntime.observe(context.getContentResolver(), DeviceCardProvider.URI, false, cardObserver);
         installed = true;
         requestLoad();
     }
@@ -170,13 +191,18 @@ public final class OHealthSleepHook {
         }
     }
 
+    private static void postRender() {
+        Handler target = main;
+        if (target != null) target.post(OHealthSleepHook::renderAll);
+    }
+
     private static void updateAccount(Object value) {
         String account = value instanceof String text ? text : "";
         if (account.isBlank() || "com.heytap.health".equals(account)) return;
         if (!account.equals(observedAccount)) {
             observedAccount = account;
             cache = Cache.empty();
-            MAIN.post(OHealthSleepHook::renderAll);
+            postRender();
             requestLoad();
         }
     }
@@ -184,7 +210,37 @@ public final class OHealthSleepHook {
     private static void requestLoad() {
         if (worker == null) return;
         worker.removeCallbacks(RELOAD);
-        worker.post(RELOAD);
+        worker.postDelayed(RELOAD, RELOAD_DEBOUNCE_MS);
+    }
+
+    private static void scheduleCardCheck() {
+        if (worker == null) return;
+        worker.removeCallbacks(CHECK_CARD);
+        worker.postDelayed(CHECK_CARD, CARD_CHECK_DEBOUNCE_MS);
+    }
+
+    private static void checkCardChange() {
+        Cache current = cache;
+        String account = currentAccount();
+        if (account.isBlank()) {
+            if (current.ready) {
+                cache = Cache.empty();
+                postRender();
+            }
+            return;
+        }
+        Bundle band = OHealthDeviceHook.registeredSnapshot();
+        if (band == null && context != null) {
+            try {
+                band = context.getContentResolver().call(DeviceCardProvider.URI, "bandDisplay", null, null);
+            } catch (Throwable ignored) { }
+        }
+        boolean registered = band != null && band.getBoolean("registered", false);
+        String deviceId = band == null ? "" : band.getString("deviceId", "");
+        if (!shouldReloadOnCardChange(current.ready, current.device, registered, deviceId)) return;
+        cache = Cache.empty();
+        postRender();
+        if (registered) requestLoad();
     }
 
     private static String currentAccount() {
@@ -208,7 +264,10 @@ public final class OHealthSleepHook {
     private static void load() {
         try {
             String account = currentAccount();
-            Bundle band = context.getContentResolver().call(DeviceCardProvider.URI, "bandDisplay", null, null);
+            Bundle band = account.isBlank() ? null : OHealthDeviceHook.registeredSnapshot();
+            if (!account.isBlank() && band == null && context != null) {
+                band = context.getContentResolver().call(DeviceCardProvider.URI, "bandDisplay", null, null);
+            }
             if (account.isBlank() || band == null || !band.getBoolean("registered")) {
                 cache = Cache.empty();
             } else {
@@ -259,7 +318,7 @@ public final class OHealthSleepHook {
         } catch (Throwable unavailable) {
             cache = Cache.empty();
         }
-        MAIN.post(OHealthSleepHook::renderAll);
+        postRender();
     }
 
     private static long sleepStart(long time) {

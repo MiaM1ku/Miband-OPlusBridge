@@ -410,28 +410,47 @@ public final class MyDevicesHook {
         }
     }
 
-    private static volatile String pictureMac = "";
-    private static volatile String pictureUri = "";
-    private static volatile long pictureAt;
+    static final long PICTURE_CACHE_TTL_MS = 30_000L;
+    private static volatile PictureCache pictureCache;
+
+    record PictureCache(String mac, String uri, long atMs) {
+        boolean fresh(long nowMs, long ttlMs) {
+            return atMs >= 0 && nowMs >= atMs && (nowMs - atMs) < ttlMs;
+        }
+    }
+
+    static void invalidatePictureCache() {
+        pictureCache = null;
+    }
+
+    private static PictureCache updatePictureCache(android.os.Bundle display, long nowMs) {
+        PictureCache prev = pictureCache;
+        String mac = prev == null ? "" : prev.mac();
+        String uri = prev == null ? "" : prev.uri();
+        if (display != null) {
+            String rawMac = display.getString("mac", "");
+            String rawUri = display.getString("imageUri", "");
+            mac = rawMac == null ? "" : rawMac;
+            uri = rawUri == null ? "" : rawUri;
+        }
+        PictureCache next = new PictureCache(mac, uri, nowMs);
+        pictureCache = next;
+        return next;
+    }
 
     private static String pictureFor(Context context, Object device) {
         try {
             long now = android.os.SystemClock.elapsedRealtime();
-            if (now - pictureAt > 2_000) {
-                pictureAt = now;
+            PictureCache current = pictureCache;
+            if (current == null || !current.fresh(now, PICTURE_CACHE_TTL_MS)) {
                 android.os.Bundle display = context.getContentResolver().call(
                         DeviceCardProvider.URI, "bandDisplay", null, null);
-                if (display != null) {
-                    String mac = display.getString("mac", "");
-                    String image = display.getString("imageUri", "");
-                    pictureMac = mac == null ? "" : mac;
-                    pictureUri = image == null ? "" : image;
-                }
+                current = updatePictureCache(display, now);
             }
-            if (pictureUri.isEmpty() || pictureMac.isEmpty()) return "";
+            if (current.uri().isEmpty() || current.mac().isEmpty()) return "";
             String mac = String.valueOf(XposedHelpers.callMethod(device, "getMac"));
-            if (!io.github.miam1ku.mibandoplusbridge.data.MacIds.same(pictureMac, mac)) return "";
-            return pictureUri;
+            if (!io.github.miam1ku.mibandoplusbridge.data.MacIds.same(current.mac(), mac)) return "";
+            return current.uri();
         } catch (Throwable failure) {
             return "";
         }
@@ -532,6 +551,7 @@ public final class MyDevicesHook {
                 if (now == null && before == null) before = published();
                 if (before != null && (now == null || !before.id().equals(now.id()))
                         && !before.id().equals(withdrawn)) {
+                    invalidatePictureCache();
                     removed.invoke(observer, before.id(), false, PACKAGE);
                     withdrawn = before.id();
                     HookRuntime.carry(CARRIED_CARD, null);
@@ -540,8 +560,10 @@ public final class MyDevicesHook {
                     withdrawn = null;
                     HookRuntime.carry(CARRIED_CARD, now.id());
                     if (before == null || !before.id().equals(now.id())) {
+                        invalidatePictureCache();
                         added.invoke(observer, now.id());
                     } else if (before.revision() != now.revision()) {
+                        invalidatePictureCache();
                         updated.invoke(observer, now.id());
                     }
                 }
@@ -556,6 +578,7 @@ public final class MyDevicesHook {
             try {
                 android.os.Bundle display = context.getContentResolver().call(
                         DeviceCardProvider.URI, "bandDisplay", null, null);
+                if (display != null) updatePictureCache(display, android.os.SystemClock.elapsedRealtime());
                 if (display == null || !display.getBoolean("registered", false)) return null;
                 String id = display.getString("deviceId", "");
                 if (id == null || id.isBlank()) return null;

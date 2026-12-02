@@ -22,8 +22,17 @@ import org.json.JSONObject;
 final class OHealthLockCardHook {
     private static final String HEART = "content://com.heytap.health.sporthealthprovider/open/heartRate";
     private static final String SPORT = "content://com.heytap.health.sporthealthprovider/assistantScreen/sport";
+    static final long FALLBACK_CACHE_MS = 5_000L;
 
     private static volatile Context app;
+    private static final Object FALLBACK_LOCK = new Object();
+    private static volatile FallbackCache fallbackCache;
+
+    record FallbackCache(Bundle band, long atMs) {
+        boolean fresh(long nowMs, long ttlMs) {
+            return atMs >= 0 && nowMs >= atMs && (nowMs - atMs) < ttlMs;
+        }
+    }
 
     private OHealthLockCardHook() {}
 
@@ -57,6 +66,7 @@ final class OHealthLockCardHook {
     }
 
     static void notifyCards(Context context) {
+        fallbackCache = null;
         if (context == null) return;
         try {
             context.getContentResolver().notifyChange(Uri.parse(HEART), null);
@@ -91,11 +101,29 @@ final class OHealthLockCardHook {
         if (shown != null) return shown;
         Context context = app;
         if (context == null) return null;
+        long now = android.os.SystemClock.elapsedRealtime();
+        FallbackCache cached = fallbackCache;
+        if (cached != null && cached.fresh(now, FALLBACK_CACHE_MS)) {
+            return cached.band() == null ? null : new Bundle(cached.band());
+        }
+        synchronized (FALLBACK_LOCK) {
+            now = android.os.SystemClock.elapsedRealtime();
+            cached = fallbackCache;
+            if (cached != null && cached.fresh(now, FALLBACK_CACHE_MS)) {
+                return cached.band() == null ? null : new Bundle(cached.band());
+            }
+            Bundle fetched = fetchBandDisplay(context);
+            fallbackCache = new FallbackCache(fetched, android.os.SystemClock.elapsedRealtime());
+            return fetched == null ? null : new Bundle(fetched);
+        }
+    }
+
+    private static Bundle fetchBandDisplay(Context context) {
         long token = Binder.clearCallingIdentity();
         try {
             Bundle result = context.getContentResolver().call(DeviceCardProvider.URI, "bandDisplay", null, null);
             if (result == null || !result.getBoolean("registered", false)) return null;
-            return result;
+            return new Bundle(result);
         } catch (Throwable failure) {
             HookRuntime.log("OHEALTH_LOCK_BAND " + failure.getClass().getSimpleName());
             return null;

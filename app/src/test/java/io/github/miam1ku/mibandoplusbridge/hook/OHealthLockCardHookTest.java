@@ -25,4 +25,17 @@ public final class OHealthLockCardHookTest {
         assertEquals(8000, OHealthLockCardHook.stepToShow(43, 8000));
         assertEquals(43, OHealthLockCardHook.stepToShow(43, -1));
     }
+
+    @Test public void fallbackBandCacheHonorsFiveSecondCooldown() {
+        assertEquals(5_000L, OHealthLockCardHook.FALLBACK_CACHE_MS);
+        OHealthLockCardHook.FallbackCache miss = new OHealthLockCardHook.FallbackCache(null, 1_000L);
+        assertTrue(miss.fresh(1_000L, OHealthLockCardHook.FALLBACK_CACHE_MS));
+        assertTrue(miss.fresh(5_999L, OHealthLockCardHook.FALLBACK_CACHE_MS));
+        assertFalse(miss.fresh(6_000L, OHealthLockCardHook.FALLBACK_CACHE_MS));
+        assertFalse(miss.fresh(999L, OHealthLockCardHook.FALLBACK_CACHE_MS));
+
+        OHealthLockCardHook.FallbackCache uninitialized = new OHealthLockCardHook.FallbackCache(null, -1L);
+        assertFalse(uninitialized.fresh(0L, OHealthLockCardHook.FALLBACK_CACHE_MS));
+        OHealthLockCardHook.notifyCards(null);
+    }
 }
