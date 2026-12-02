@@ -94,6 +94,71 @@ public final class SessionLogTest {
         assertEquals(log, SessionLog.keepLastStarts(log, 3));
     }
 
+    @Test public void retainStrictlyEnforcesByteLimitIncludingHeaderAndUtf8() {
+        StringBuilder big = new StringBuilder("--- module start 2026-12-02T00:00:00Z ---\n");
+        for (int i = 0; i < 6_000; i++) {
+            big.append("2026-12-02T00:00:00Z 手环同步事件 line=").append(i).append(" payload=abcdefghij\n");
+        }
+        String retained = SessionLog.retain(big.toString());
+        byte[] bytes = retained.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("retained bytes " + bytes.length + " > MAX_BYTES", bytes.length <= SessionLog.MAX_BYTES);
+        assertTrue(retained.startsWith("--- module start 2026-12-02T00:00:00Z ---\n… earlier lines trimmed\n"));
+        assertTrue(retained.contains("line=5999"));
+        assertFalse(retained.contains("\uFFFD"));
+
+        String compact = SessionLog.retain(big.toString(), SessionLog.TRIM_TARGET_BYTES);
+        byte[] compactBytes = compact.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("compact bytes " + compactBytes.length + " > TRIM_TARGET_BYTES",
+                compactBytes.length <= SessionLog.TRIM_TARGET_BYTES);
+        assertTrue(compact.startsWith("--- module start 2026-12-02T00:00:00Z ---\n… earlier lines trimmed\n"));
+        assertTrue(compact.contains("line=5999"));
+        assertFalse(compact.contains("\uFFFD"));
+
+        // Small limit smaller than prefix still obeys strict UTF-8 byte bound without replacement chars.
+        String tiny = SessionLog.retain("手环".repeat(50), 16);
+        assertTrue(tiny.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 16);
+        assertFalse(tiny.contains("\uFFFD"));
+    }
+
+    @Test public void lineCompactsWithHysteresisToTrimTargetAndThenAppends() throws Exception {
+        java.io.File dir = java.nio.file.Files.createTempDirectory("session-log-hysteresis").toFile();
+        try {
+            android.content.Context context = new android.content.ContextWrapper(null) {
+                @Override public java.io.File getNoBackupFilesDir() { return dir; }
+            };
+            java.io.File log = new java.io.File(dir, "session-log.txt");
+            StringBuilder seed = new StringBuilder("--- module start 2026-12-02T00:00:00Z ---\n");
+            String row = "2026-12-02T00:00:00Z HEARTBEAT ok payload=0123456789abcdef\n";
+            while (seed.length() + row.length() < SessionLog.MAX_BYTES) {
+                seed.append(row);
+            }
+            java.nio.file.Files.write(log.toPath(), seed.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertTrue(log.length() < SessionLog.MAX_BYTES);
+
+            SessionLog.line(context, "TRIGGER_COMPACTION_EVENT_0123456789abcdef0123456789abcdef");
+            long afterCompact = log.length();
+            assertTrue("expected compaction <= TRIM_TARGET_BYTES, got " + afterCompact,
+                    afterCompact <= SessionLog.TRIM_TARGET_BYTES);
+            assertTrue(afterCompact > SessionLog.TRIM_TARGET_BYTES - 1024);
+            String afterText = new String(java.nio.file.Files.readAllBytes(log.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(afterText.startsWith("--- module start 2026-12-02T00:00:00Z ---\n… earlier lines trimmed\n"));
+            assertTrue(afterText.contains("TRIGGER_COMPACTION_EVENT"));
+
+            // Subsequent writes stay fast O(1) appends and grow strictly above afterCompact without re-trimming.
+            SessionLog.line(context, "FAST_APPEND_AFTER_COMPACT");
+            long afterAppend = log.length();
+            assertTrue(afterAppend > afterCompact);
+            assertTrue(afterAppend <= SessionLog.MAX_BYTES);
+            String appendedText = new String(java.nio.file.Files.readAllBytes(log.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(appendedText.contains("FAST_APPEND_AFTER_COMPACT"));
+        } finally {
+            for (java.io.File file : dir.listFiles()) file.delete();
+            dir.delete();
+        }
+    }
+
     private static int count(String text) {
         int count = 0;
         int from = 0;

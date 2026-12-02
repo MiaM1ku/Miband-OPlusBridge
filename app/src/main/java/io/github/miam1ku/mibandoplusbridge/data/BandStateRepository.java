@@ -148,22 +148,52 @@ public final class BandStateRepository {
             }
             int previousBattery = state.getInt("battery", -1);
             int previousChargerState = state.getInt("chargerState", 0);
-            var editor = state.edit().putBoolean("connected", connected)
-                    .putString("verifiedFirmware", firmware).putString("verifiedHardware", hardware)
-                    .putLong("lastUpdateMs", System.currentTimeMillis())
-                    .putLong("revision", state.getLong("revision", 0) + 1);
-            writeBattery(editor, batteryState);
-            if (sku != null && !sku.isBlank()) editor.putString("sku", sku);
-            if (!editor.commit()) {
-                throw new IllegalStateException("BAND_STATE_STORAGE_FAILED");
-            }
-            if (previousBattery != battery
-                    || previousChargerState != (batteryState.chargerState() == null ? 0 : batteryState.chargerState())) {
-                // One line per change: the wrist value and the phone value can be compared later.
-                SessionLog.line(context, "BATTERY level=" + battery + " chargerState=" + chargerState);
-            }
-            context.getContentResolver().notifyChange(DeviceCardProvider.URI, null);
+            applyVerifiedDevice(state, batteryState, connected, firmware, hardware, sku,
+                    System.currentTimeMillis(), () -> {
+                        if (previousBattery != battery
+                                || previousChargerState != (batteryState.chargerState() == null
+                                        ? 0 : batteryState.chargerState())) {
+                            // One line per change: the wrist value and the phone value can be compared later.
+                            SessionLog.line(context, "BATTERY level=" + battery + " chargerState=" + chargerState);
+                        }
+                        context.getContentResolver().notifyChange(DeviceCardProvider.URI, null);
+                    });
         }
+    }
+
+    static boolean verifiedDeviceUnchanged(LocalPrefs state, BandBatteryState battery, boolean connected,
+                                           String firmware, String hardware, String sku) {
+        if (!state.has("connected") || state.getBoolean("connected", false) != connected) return false;
+        if (state.getInt("battery", -1) != battery.level()) return false;
+        boolean telemetrySame = battery.charging() == null
+                ? !state.has("charging") && !state.has("chargerState")
+                : state.has("charging")
+                        && state.getBoolean("charging", false) == battery.charging()
+                        && state.has("chargerState")
+                        && state.getInt("chargerState", 0) == battery.chargerState();
+        if (!telemetrySame) return false;
+        if (!firmware.equals(state.getString("verifiedFirmware", ""))) return false;
+        if (!hardware.equals(state.getString("verifiedHardware", ""))) return false;
+        return sku == null || sku.isBlank() || sku.equals(state.getString("sku", ""));
+    }
+
+    static boolean applyVerifiedDevice(LocalPrefs state, BandBatteryState batteryState,
+                                       boolean connected, String firmware, String hardware,
+                                       String sku, long nowMs, Runnable onChanged) {
+        if (verifiedDeviceUnchanged(state, batteryState, connected, firmware, hardware, sku)) {
+            return false;
+        }
+        var editor = state.edit().putBoolean("connected", connected)
+                .putString("verifiedFirmware", firmware).putString("verifiedHardware", hardware)
+                .putLong("lastUpdateMs", nowMs)
+                .putLong("revision", state.getLong("revision", 0) + 1);
+        writeBattery(editor, batteryState);
+        if (sku != null && !sku.isBlank()) editor.putString("sku", sku);
+        if (!editor.commit()) {
+            throw new IllegalStateException("BAND_STATE_STORAGE_FAILED");
+        }
+        if (onChanged != null) onChanged.run();
+        return true;
     }
 
     /** Clear stale charging telemetry when the current response supplies only a percentage. */

@@ -23,7 +23,9 @@ import java.util.zip.ZipOutputStream;
 public final class SessionLog {
     static final String START_MARK = "--- module start ";
     static final int KEPT_STARTS = 3;
-    private static final long MAX_BYTES = 256 * 1024;
+    static final long MAX_BYTES = 256 * 1024;
+    static final long TRIM_TARGET_BYTES = 192 * 1024;
+    private static final String TRIMMED_LINE = "… earlier lines trimmed\n";
     private static final Object LOCK = new Object();
     private static boolean started;
 
@@ -62,8 +64,10 @@ public final class SessionLog {
         synchronized (LOCK) {
             try {
                 File file = logFile(context);
-                if (file.length() + bytes.length > MAX_BYTES && file.isFile()) {
-                    String kept = retain(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8) + row);
+                if (file.length() + bytes.length > MAX_BYTES) {
+                    String existing = file.isFile()
+                            ? new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8) : "";
+                    String kept = retain(existing + row, TRIM_TARGET_BYTES);
                     try (FileOutputStream out = new FileOutputStream(file, false)) {
                         out.write(kept.getBytes(StandardCharsets.UTF_8));
                     }
@@ -211,24 +215,57 @@ public final class SessionLog {
 
     /** Keeps the newest {@code keep} module starts. A single start that is still too long is cut from the tail. */
     static String retain(String text) {
+        return retain(text, MAX_BYTES);
+    }
+
+    static String retain(String text, long limit) {
+        if (text == null || text.isEmpty() || limit <= 0) return "";
         String kept = keepLastStarts(text, KEPT_STARTS);
         byte[] raw = kept.getBytes(StandardCharsets.UTF_8);
-        while (raw.length > MAX_BYTES && countStarts(kept) > 1) {
+        while (raw.length > limit && countStarts(kept) > 1) {
             kept = keepLastStarts(kept, countStarts(kept) - 1);
             raw = kept.getBytes(StandardCharsets.UTF_8);
         }
-        if (raw.length <= MAX_BYTES) return kept;
-        int from = raw.length - (int) MAX_BYTES;
-        String tail = new String(raw, from, raw.length - from, StandardCharsets.UTF_8);
-        int newline = tail.indexOf('\n');
-        if (newline >= 0 && newline + 1 < tail.length()) tail = tail.substring(newline + 1);
+        if (raw.length <= limit) return kept;
+        int maxBytes = (int) limit;
+        String head = "";
         int marker = kept.indexOf(START_MARK);
-        if (marker >= 0 && !tail.startsWith(START_MARK)) {
+        if (marker >= 0) {
             int end = kept.indexOf('\n', marker);
-            String head = end < 0 ? kept.substring(marker) : kept.substring(marker, end + 1);
-            return head + "… earlier lines trimmed\n" + tail;
+            head = end < 0 ? kept.substring(marker) : kept.substring(marker, end + 1);
         }
-        return "… earlier lines trimmed\n" + tail;
+        String prefix = head + TRIMMED_LINE;
+        byte[] prefixBytes = prefix.getBytes(StandardCharsets.UTF_8);
+        if (prefixBytes.length > maxBytes) {
+            head = "";
+            prefix = TRIMMED_LINE;
+            prefixBytes = prefix.getBytes(StandardCharsets.UTF_8);
+        }
+        if (prefixBytes.length >= maxBytes) {
+            return tailUtf8(raw, maxBytes);
+        }
+        int tailBudget = maxBytes - prefixBytes.length;
+        int from = raw.length - tailBudget;
+        while (from < raw.length && (raw[from] & 0xC0) == 0x80) from++;
+        int nl = -1;
+        for (int i = from; i < raw.length - 1; i++) {
+            if (raw[i] == '\n') {
+                nl = i;
+                break;
+            }
+        }
+        if (nl >= 0) from = nl + 1;
+        String tail = new String(raw, from, raw.length - from, StandardCharsets.UTF_8);
+        if (!head.isEmpty() && tail.startsWith(START_MARK)) {
+            return TRIMMED_LINE + tail;
+        }
+        return prefix + tail;
+    }
+
+    private static String tailUtf8(byte[] raw, int maxBytes) {
+        int from = Math.max(0, raw.length - maxBytes);
+        while (from < raw.length && (raw[from] & 0xC0) == 0x80) from++;
+        return new String(raw, from, raw.length - from, StandardCharsets.UTF_8);
     }
 
     static String keepLastStarts(String text, int keep) {

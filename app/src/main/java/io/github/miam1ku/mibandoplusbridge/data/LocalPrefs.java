@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
 
@@ -23,8 +24,13 @@ import org.xmlpull.v1.XmlPullParser;
  * flag is already in the user's SharedPreferences.</p>
  */
 public final class LocalPrefs {
+    private record CacheEntry(JSONObject json, long lastModified, long length) {}
+
+    private static final ConcurrentHashMap<String, CacheEntry> CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Object> FILE_LOCKS = new ConcurrentHashMap<>();
+
     private final File file;
-    private JSONObject json;
+    private volatile JSONObject json;
 
     private LocalPrefs(File file, JSONObject json) {
         this.file = file;
@@ -41,14 +47,19 @@ public final class LocalPrefs {
             json = importShared(context, name);
             JSONObject disk = importXml(new File(context.getDataDir(), "shared_prefs/" + name + ".xml"));
             if (prefer(disk, json, name)) json = disk;
-            if (json.length() > 0) writeJson(file, json);
+            if (json.length() > 0) {
+                JSONObject saved = writeJsonSnapshot(file, json);
+                if (saved != null) json = saved;
+            }
         }
         return new LocalPrefs(file, json);
     }
 
+    public boolean has(String key) { return json.has(key); }
     public boolean getBoolean(String key, boolean fallback) { return json.optBoolean(key, fallback); }
     public String getString(String key, String fallback) {
-        return json.has(key) ? json.optString(key, fallback) : fallback;
+        JSONObject snapshot = json;
+        return snapshot.has(key) ? snapshot.optString(key, fallback) : fallback;
     }
     public int getInt(String key, int fallback) { return json.optInt(key, fallback); }
     public long getLong(String key, long fallback) { return json.optLong(key, fallback); }
@@ -72,8 +83,9 @@ public final class LocalPrefs {
         }
         public boolean commit() {
             synchronized (LocalPrefs.this) {
-                if (!writeJson(file, next)) return false;
-                json = next;
+                JSONObject published = writeJsonSnapshot(file, next);
+                if (published == null) return false;
+                json = published;
                 return true;
             }
         }
@@ -99,34 +111,104 @@ public final class LocalPrefs {
     }
 
     static Stored readStored(File file) {
-        if (!file.isFile() || file.length() == 0) return new Stored(new JSONObject(), false);
-        try {
-            byte[] bytes = Files.readAllBytes(file.toPath());
-            if (bytes.length == 0) return new Stored(new JSONObject(), false);
-            return new Stored(new JSONObject(new String(bytes, StandardCharsets.UTF_8)), true);
-        } catch (Exception failed) {
-            note("LOCAL_PREFS_READ_FAILED " + file.getName(), failed);
-            return new Stored(new JSONObject(), true);
+        String key = cacheKey(file);
+        if (!file.isFile()) {
+            CACHE.remove(key);
+            return new Stored(new JSONObject(), false);
+        }
+        long length = file.length();
+        if (length == 0) {
+            CACHE.remove(key);
+            return new Stored(new JSONObject(), false);
+        }
+        long modified = file.lastModified();
+        CacheEntry cached = CACHE.get(key);
+        if (cached != null && cached.lastModified == modified && cached.length == length) {
+            return new Stored(cached.json, true);
+        }
+        synchronized (fileLock(key)) {
+            if (!file.isFile()) {
+                CACHE.remove(key);
+                return new Stored(new JSONObject(), false);
+            }
+            length = file.length();
+            if (length == 0) {
+                CACHE.remove(key);
+                return new Stored(new JSONObject(), false);
+            }
+            modified = file.lastModified();
+            cached = CACHE.get(key);
+            if (cached != null && cached.lastModified == modified && cached.length == length) {
+                return new Stored(cached.json, true);
+            }
+            try {
+                byte[] bytes = Files.readAllBytes(file.toPath());
+                if (bytes.length == 0) {
+                    CACHE.remove(key);
+                    return new Stored(new JSONObject(), false);
+                }
+                JSONObject parsed = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+                if (file.lastModified() == modified && file.length() == length) {
+                    CACHE.put(key, new CacheEntry(parsed, modified, length));
+                } else {
+                    CACHE.remove(key);
+                }
+                return new Stored(parsed, true);
+            } catch (Exception failed) {
+                CACHE.remove(key);
+                note("LOCAL_PREFS_READ_FAILED " + file.getName(), failed);
+                return new Stored(new JSONObject(), true);
+            }
         }
     }
 
     static boolean writeJson(File file, JSONObject json) {
-        File dir = file.getParentFile();
-        if (dir != null) dir.mkdirs();
-        File tmp = new File(file.getPath() + ".tmp");
-        try {
-            Files.write(tmp.toPath(), json.toString().getBytes(StandardCharsets.UTF_8));
+        return writeJsonSnapshot(file, json) != null;
+    }
+
+    private static JSONObject writeJsonSnapshot(File file, JSONObject json) {
+        String key = cacheKey(file);
+        synchronized (fileLock(key)) {
+            File dir = file.getParentFile();
+            if (dir != null) dir.mkdirs();
+            File tmp = new File(file.getPath() + ".tmp");
             try {
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException unsupported) {
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                String encoded = json.toString();
+                JSONObject snapshot = new JSONObject(encoded);
+                Files.write(tmp.toPath(), encoded.getBytes(StandardCharsets.UTF_8));
+                CACHE.remove(key);
+                try {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+                long length = file.length();
+                if (length > 0) {
+                    CACHE.put(key, new CacheEntry(snapshot, file.lastModified(), length));
+                }
+                return snapshot;
+            } catch (Exception failed) {
+                tmp.delete();
+                note("LOCAL_PREFS_WRITE_FAILED " + file.getName(), failed);
+                return null;
             }
-            return true;
-        } catch (Exception failed) {
-            tmp.delete();
-            note("LOCAL_PREFS_WRITE_FAILED " + file.getName(), failed);
-            return false;
         }
+    }
+
+    private static String cacheKey(File file) {
+        try {
+            return file.getCanonicalPath();
+        } catch (Exception ignored) {
+            return file.getAbsolutePath();
+        }
+    }
+
+    private static Object fileLock(String key) {
+        return FILE_LOCKS.computeIfAbsent(key, ignored -> new Object());
+    }
+
+    static void clearCacheForTest() {
+        CACHE.clear();
     }
 
     private static void note(String line, Exception failed) {

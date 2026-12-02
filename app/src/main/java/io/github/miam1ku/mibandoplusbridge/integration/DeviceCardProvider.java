@@ -41,17 +41,17 @@ public final class DeviceCardProvider extends ContentProvider {
     private void requireReader() {
         int uid = Binder.getCallingUid();
         if (uid == Process.myUid() || uid == 0 || uid == 2000) return; // self, root, developer shell
-        if (!uidHas(HOST) && !uidHas(HEALTH)) throw new SecurityException("DEVICE_CARD_CALLER_NOT_AUTHORIZED");
+        if (!uidHas(uid, HOST) && !uidHas(uid, HEALTH)) throw new SecurityException("DEVICE_CARD_CALLER_NOT_AUTHORIZED");
     }
 
     private void requireSyncCaller() {
         int uid = Binder.getCallingUid();
         if (uid == Process.myUid()) return;
-        if (!uidHas(HEALTH)) throw new SecurityException("DEVICE_SYNC_CALLER_NOT_AUTHORIZED");
+        if (!uidHas(uid, HEALTH)) throw new SecurityException("DEVICE_SYNC_CALLER_NOT_AUTHORIZED");
     }
 
-    private boolean uidHas(String packageName) {
-        return io.github.miam1ku.mibandoplusbridge.HostIdentity.uidHas(getContext(), Binder.getCallingUid(), packageName);
+    private boolean uidHas(int uid, String packageName) {
+        return HostIdentity.uidHas(getContext(), uid, packageName);
     }
 
     private io.github.miam1ku.mibandoplusbridge.data.LocalPrefs state() {
@@ -209,8 +209,22 @@ public final class DeviceCardProvider extends ContentProvider {
     }
 
     private String bodyIcon(io.github.miam1ku.mibandoplusbridge.data.LocalPrefs state) {
-        String body = io.github.miam1ku.mibandoplusbridge.data.DeviceImageStore.uri(getContext());
+        String body = imageUri(getContext(), state);
         return body.isEmpty() ? spaceIcon(state) : body;
+    }
+
+    static String imageUri(Context context, io.github.miam1ku.mibandoplusbridge.data.LocalPrefs state) {
+        if (context == null || state == null || !state.getBoolean("registered", false)) return "";
+        try {
+            var image = io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, "device-image");
+            if (!state.getString("modelId", "").equals(image.getString("model", ""))) return "";
+            File file = new File(image.getString("file", ""));
+            if (!file.isFile() || file.length() == 0) return "";
+            long version = image.getLong("version", 0);
+            return "content://" + AUTHORITY + "/device_image/miband-body-" + version + ".png";
+        } catch (RuntimeException unavailable) {
+            return "";
+        }
     }
 
     @Override public Uri insert(Uri uri, ContentValues values) {
@@ -261,18 +275,17 @@ public final class DeviceCardProvider extends ContentProvider {
         var state = state();
         Bundle display = new Bundle();
         boolean registered = state.getBoolean("registered", false);
+        String modelId = state.getString("modelId", "");
         display.putBoolean("registered", registered);
-        display.putString("name", BandCatalog.displayName(
-                state.getString("modelId", ""), state.getString("name", "")));
+        display.putString("name", BandCatalog.displayName(modelId, state.getString("name", "")));
         display.putString("deviceId", state.getString("deviceId", ""));
         display.putString("mac", state.getString("mac", ""));
-        display.putString("modelId", state.getString("modelId", ""));
+        display.putString("modelId", modelId);
         display.putString("firmware", state.getString("verifiedFirmware", ""));
         display.putString("hardware", state.getString("verifiedHardware", ""));
         display.putBoolean("connected", registered && state.getBoolean("connected", false));
         display.putInt("battery", state.getInt("battery", -1));
         display.putBoolean("charging", state.getBoolean("charging", false));
-        display.putInt("historyFiles", new io.github.miam1ku.mibandoplusbridge.data.RawFitnessFileStore(getContext()).storedFiles());
         display.putLong("stepsToday", state.getLong("stepsToday", -1));
         display.putInt("heartRate", state.getInt("heartRate", -1));
         display.putLong("registeredAtMs", state.getLong("registeredAtMs", 0));
@@ -281,7 +294,7 @@ public final class DeviceCardProvider extends ContentProvider {
         display.putLong("stepsAtMs", state.getLong("stepsAtMs", 0));
         display.putLong("lastUpdateMs", state.getLong("lastUpdateMs", 0));
         display.putLong("revision", state.getLong("revision", 0));
-        display.putString("imageUri", io.github.miam1ku.mibandoplusbridge.data.DeviceImageStore.uri(getContext()));
+        display.putString("imageUri", imageUri(getContext(), state));
         return display;
     }
 }
