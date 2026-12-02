@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package io.github.miam1ku.mibandoplusbridge.hook;
 
+import io.github.miam1ku.mibandoplusbridge.data.StepAggregateAuditStore.Request;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -195,5 +198,101 @@ public final class OHealthStepAggregateHookTest {
         assertFalse(token.matchesValues("account", null, 20261101, -2, 91L, 12000));
         token.applied = true;
         assertFalse(token.matchesValues("account", null, 20261101, -2, 91L, 11292));
+    }
+
+    private static Request stepRequest(LocalDate day, long daySteps) {
+        int date = day.getYear() * 10_000 + day.getMonthValue() * 100 + day.getDayOfMonth();
+        long startMs = day.atStartOfDay(ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli();
+        return new Request("account", "miband11_dev", "02:00:00:00:00:11",
+                date, startMs, "Asia/Shanghai", daySteps, 1);
+    }
+
+    @Test public void maxAggregateStepsReadsHighestAggregateModeAndIgnoresDeviceRows() {
+        assertEquals(11292L, OHealthStepAggregateHook.maxAggregateSteps(originals()));
+        assertEquals(-1L, OHealthStepAggregateHook.maxAggregateSteps(List.of(row(3, "MAC", -3, 9999))));
+        assertEquals(-1L, OHealthStepAggregateHook.maxAggregateSteps(List.of()));
+    }
+
+    @Test public void consistentCachedDayIsSkippedUntilRequestStepsReviewOrRecordsChange() {
+        Request req = stepRequest(LocalDate.of(2026, 11, 1), 500);
+        var cached = new OHealthStepAggregateHook.AuditCacheEntry(req, 500L, false, "CONSISTENT", 1_000L, 4L);
+
+        // Unchanged even hours later -> SKIP
+        assertEquals(OHealthStepAggregateHook.AuditAction.SKIP,
+                OHealthStepAggregateHook.decideAudit(cached, 1_000L, req, 500L, false, false,
+                        1_000L + 3 * 60 * 60_000L, 4L).action());
+
+        // Local DBSportDataStat steps increased -> RUN
+        assertEquals(OHealthStepAggregateHook.AuditAction.RUN,
+                OHealthStepAggregateHook.decideAudit(cached, 1_000L, req, 9_000L, false, false,
+                        1_000L + 60_000L, 4L).action());
+
+        // Stale persisted review still present -> RUN to clear
+        assertEquals(OHealthStepAggregateHook.AuditAction.RUN,
+                OHealthStepAggregateHook.decideAudit(cached, 1_000L, req, 500L, false, true,
+                        1_000L + 60_000L, 4L).action());
+
+        // Request changed -> RUN
+        Request changed = stepRequest(LocalDate.of(2026, 11, 1), 600);
+        assertEquals(OHealthStepAggregateHook.AuditAction.RUN,
+                OHealthStepAggregateHook.decideAudit(cached, 1_000L, changed, 500L, false, false,
+                        1_000L + 60_000L, 4L).action());
+
+        // New RECORDS_URI data arrived -> RUN
+        assertEquals(OHealthStepAggregateHook.AuditAction.RUN,
+                OHealthStepAggregateHook.decideAudit(cached, 1_000L, req, 500L, false, false,
+                        1_000L + 60_000L, 5L).action());
+    }
+
+    @Test public void evidencePendingSkipsWithinLongRecheckIntervalUnlessDataOrApprovalChanges() {
+        Request req = stepRequest(LocalDate.of(2026, 11, 1), 221);
+        var cached = new OHealthStepAggregateHook.AuditCacheEntry(req, 11292L, false, "EVIDENCE_PENDING", 10_000L, 7L);
+
+        // 5 minutes later with no changes -> SKIP (does not re-query sourceMinutes)
+        assertEquals(OHealthStepAggregateHook.AuditAction.SKIP,
+                OHealthStepAggregateHook.decideAudit(cached, 10_000L, req, 11292L, false, false,
+                        10_000L + 5 * 60_000L, 7L).action());
+
+        // 59 minutes later -> still SKIP
+        assertEquals(OHealthStepAggregateHook.AuditAction.SKIP,
+                OHealthStepAggregateHook.decideAudit(cached, 10_000L, req, 11292L, false, false,
+                        10_000L + 59 * 60_000L, 7L).action());
+
+        // 60 minutes later -> RUN long fallback recheck
+        assertEquals(OHealthStepAggregateHook.AuditAction.RUN,
+                OHealthStepAggregateHook.decideAudit(cached, 10_000L, req, 11292L, false, false,
+                        10_000L + OHealthStepAggregateHook.EVIDENCE_PENDING_RECHECK_MS, 7L).action());
+
+        // New RECORDS_URI data within 30s -> DEFER (coalesces burst)
+        var deferred = OHealthStepAggregateHook.decideAudit(cached, 10_000L, req, 11292L, false, false,
+                15_000L, 8L);
+        assertEquals(OHealthStepAggregateHook.AuditAction.DEFER, deferred.action());
+        assertEquals(25_000L, deferred.deferMs());
+
+        // New RECORDS_URI data after 30s -> RUN immediately
+        assertEquals(OHealthStepAggregateHook.AuditAction.RUN,
+                OHealthStepAggregateHook.decideAudit(cached, 10_000L, req, 11292L, false, false,
+                        45_000L, 8L).action());
+
+        // User approved -> RUN immediately even 1s after previous attempt
+        assertEquals(OHealthStepAggregateHook.AuditAction.RUN,
+                OHealthStepAggregateHook.decideAudit(cached, 10_000L, req, 11292L, true, true,
+                        11_000L, 7L).action());
+    }
+
+    @Test public void coldAndFailedEntriesRespectInitialRunAndRetryCooldown() {
+        Request req = stepRequest(LocalDate.of(2026, 11, 1), 221);
+        assertEquals(OHealthStepAggregateHook.AuditAction.RUN,
+                OHealthStepAggregateHook.decideAudit(null, null, req, 11292L, false, false, 0L, 0L).action());
+
+        var deferred = OHealthStepAggregateHook.decideAudit(null, 5_000L, req, 11292L, false, false, 15_000L, 0L);
+        assertEquals(OHealthStepAggregateHook.AuditAction.DEFER, deferred.action());
+        assertEquals(20_000L, deferred.deferMs());
+    }
+
+    @Test public void fallbackScheduleDisabledWhenNoEntriesAndLongWhenEntriesExist() {
+        assertTrue(OHealthStepAggregateHook.fallbackDelayMs(false) < 0);
+        assertEquals(OHealthStepAggregateHook.FALLBACK_SCHEDULE_MS, OHealthStepAggregateHook.fallbackDelayMs(true));
+        assertTrue(OHealthStepAggregateHook.FALLBACK_SCHEDULE_MS >= 30 * 60_000L);
     }
 }

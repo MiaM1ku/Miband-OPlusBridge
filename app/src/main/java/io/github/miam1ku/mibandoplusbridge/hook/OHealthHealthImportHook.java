@@ -15,6 +15,7 @@ import io.github.miam1ku.mibandoplusbridge.hook.xposed.XposedBridge;
 import io.github.miam1ku.mibandoplusbridge.hook.xposed.XposedHelpers;
 import io.github.miam1ku.mibandoplusbridge.HostIdentity;
 import io.github.miam1ku.mibandoplusbridge.data.HealthRecord;
+import io.github.miam1ku.mibandoplusbridge.data.HealthRecordStore;
 import io.github.miam1ku.mibandoplusbridge.integration.DeviceCardProvider;
 import io.github.miam1ku.mibandoplusbridge.integration.HealthQueueProvider;
 import java.lang.reflect.Constructor;
@@ -50,7 +51,7 @@ public final class OHealthHealthImportHook {
     private final OHealthStepWriter steps;
     private final OHealthSportWriter sports;
     private final Handler worker;
-    private final AtomicBoolean scheduled = new AtomicBoolean();
+    private final ImportTrigger trigger = new ImportTrigger();
     private final AtomicReference<String> observedAccount = new AtomicReference<>();
     private final AtomicReference<Object> observedApi = new AtomicReference<>();
     private final AtomicLong accountEpoch = new AtomicLong();
@@ -142,11 +143,15 @@ public final class OHealthHealthImportHook {
                 });
         HookRuntime.observe(context.getContentResolver(), HealthQueueProvider.URI, false,
                 new ContentObserver(null) {
-                    @Override public void onChange(boolean selfChange) { request(); }
+                    @Override public void onChange(boolean selfChange) {
+                        if (trigger.onProviderChange(false, SystemClock.elapsedRealtime())) worker.post(work);
+                    }
                 });
         HookRuntime.observe(context.getContentResolver(), HealthQueueProvider.RECORDS_URI, true,
                 new ContentObserver(null) {
-                    @Override public void onChange(boolean selfChange) { request(); }
+                    @Override public void onChange(boolean selfChange) {
+                        if (trigger.onProviderChange(true, SystemClock.elapsedRealtime())) worker.post(work);
+                    }
                 });
         HookRuntime.observe(context.getContentResolver(), DeviceCardProvider.URI, false,
                 new ContentObserver(worker) {
@@ -568,7 +573,7 @@ public final class OHealthHealthImportHook {
     }
 
     private void request() {
-        if (scheduled.compareAndSet(false, true)) worker.post(work);
+        if (trigger.request()) worker.post(work);
     }
 
     private void runScheduled() {
@@ -577,12 +582,13 @@ public final class OHealthHealthImportHook {
             worker.postDelayed(work, delay);
             return;
         }
-        scheduled.set(false);
+        trigger.beginRun();
+        boolean retryScheduled = false;
         boolean retrySoon = false;
         try {
             ensureAccount();
             if (!usableAccount(host.account())) {
-                scheduleRetry(5_000);
+                retryScheduled = scheduleRetry(5_000);
                 return;
             }
             OHealthDeviceHook.rememberBand(host.loader);
@@ -611,12 +617,14 @@ public final class OHealthHealthImportHook {
             publishCard();
             if (sports != null) sports.write(context);
             lastFailure = null;
-            if (retrySoon) scheduleRetry(2_000);
+            if (retrySoon) retryScheduled = scheduleRetry(2_000);
             OHealthHomeMetricHook.requestReload();
         } catch (Exception | LinkageError failure) {
-            scheduleRetry(transientImport(failure) ? 2_000 : FAILURE_COOLDOWN_MS);
+            retryScheduled = scheduleRetry(transientImport(failure) ? 2_000 : FAILURE_COOLDOWN_MS);
             logImportFailure(failure);
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+        } finally {
+            if (trigger.finishRun(retryScheduled)) worker.post(work);
         }
     }
 
@@ -641,9 +649,16 @@ public final class OHealthHealthImportHook {
             host.deleteRows(api, table, account, OHealthDeviceHook.healthId(devices[i]), starts[i], ends[i]);
         }
         if (starts.length > 0) host.syncCloud(api, table);
-        Bundle forgotten = context.getContentResolver().call(HealthQueueProvider.URI,
-                "forgetUnmeasuredStress", null, request);
-        if (forgotten == null) throw new IllegalStateException("STRESS_GAP_UNAVAILABLE");
+        boolean notified = false;
+        trigger.beginSelfAck();
+        try {
+            Bundle forgotten = context.getContentResolver().call(HealthQueueProvider.URI,
+                    "forgetUnmeasuredStress", null, request);
+            if (forgotten == null) throw new IllegalStateException("STRESS_GAP_UNAVAILABLE");
+            notified = forgotten.getInt("removed", 0) > 0;
+        } finally {
+            if (trigger.endSelfAck(notified, SystemClock.elapsedRealtime())) worker.post(work);
+        }
         return true;
     }
 
@@ -679,10 +694,10 @@ public final class OHealthHealthImportHook {
         }
     }
 
-    private void scheduleRetry(long wait) {
+    private boolean scheduleRetry(long wait) {
         retryAfter = SystemClock.elapsedRealtime() + wait;
-        scheduled.set(true);
         worker.postDelayed(work, wait);
+        return true;
     }
 
     private static boolean transientImport(Throwable failure) {
@@ -764,6 +779,7 @@ public final class OHealthHealthImportHook {
             int acknowledged = 0;
             int released = 0;
             boolean retained = false;
+            List<HealthRecord> confirmed = new ArrayList<>();
             for (Map.Entry<Batch, List<HealthRecord>> group : groups.entrySet()) {
                 requireAccount(account, epoch);
                 OHealthHealthModels model = host.models.get(group.getKey().kind());
@@ -771,14 +787,7 @@ public final class OHealthHealthImportHook {
                 for (HealthRecord record : group.getValue()) {
                     if (!record.hostAccepts()) {
                         requireAccount(account, epoch);
-                        Bundle receipt = new Bundle();
-                        receipt.putString("account", account);
-                        receipt.putString("recordId", record.recordId);
-                        receipt.putInt("revision", record.revision);
-                        Bundle result = context.getContentResolver().call(HealthQueueProvider.URI,
-                                "releaseUnsupported", null, receipt);
-                        if (result == null) throw new IllegalStateException("IMPORT_RECEIPT_UNAVAILABLE");
-                        released += result.getInt("released", 0);
+                        released += callReleaseUnsupported(account, record);
                         continue;
                     }
                     importable.add(record);
@@ -806,28 +815,119 @@ public final class OHealthHealthImportHook {
                     requireAccount(account, epoch);
                     found = host.read(api, account, model, records);
                 }
-                int before = acknowledged;
+                int before = confirmed.size();
                 for (HealthRecord record : records) {
                     OHealthHealthModels.Point key = model.key(account, record);
                     if (!delivered(found, key, inserted)) {
                         retained = true;
                         continue;
                     }
-                    requireAccount(account, epoch);
-                    Bundle receipt = new Bundle();
-                    receipt.putString("account", account);
-                    receipt.putString("recordId", record.recordId);
-                    receipt.putInt("revision", record.revision);
-                    Bundle result = context.getContentResolver().call(HealthQueueProvider.URI, "ack", null, receipt);
-                    if (result == null) throw new IllegalStateException("IMPORT_RECEIPT_UNAVAILABLE");
-                    acknowledged += result.getInt("acknowledged", 0);
+                    confirmed.add(record);
                 }
-                if (acknowledged == before && !missing.isEmpty()) retained = true;
+                if (confirmed.size() == before && !missing.isEmpty()) retained = true;
+            }
+            if (!confirmed.isEmpty()) {
+                acknowledged = acknowledgeRecords(account, confirmed, () -> requireAccount(account, epoch),
+                        new ReceiptTransport() {
+                            @Override public int ackBatch(String acc, String[] recordIds, int[] revisions) {
+                                return callAckBatch(acc, recordIds, revisions);
+                            }
+                            @Override public int ackSingle(String acc, String recordId, int revision) {
+                                return callAckSingle(acc, recordId, revision);
+                            }
+                        });
             }
             HookRuntime.log("OHEALTH_IMPORT_PAGE acknowledged=" + acknowledged
                     + " released=" + released + " retained=" + retained);
             // Confirmed or host-rejected rows are gone. Continue while the page made progress.
             if (acknowledged == 0 && released == 0) throw new IllegalStateException("IMPORT_READBACK_INCOMPLETE");
+        }
+    }
+
+    interface ReceiptTransport {
+        int ackBatch(String account, String[] recordIds, int[] revisions) throws Exception;
+        int ackSingle(String account, String recordId, int revision) throws Exception;
+    }
+
+    static int acknowledgeRecords(String account, List<HealthRecord> records,
+            Runnable checkAccount, ReceiptTransport transport) throws Exception {
+        if (records.isEmpty()) return 0;
+        int total = 0;
+        for (int offset = 0; offset < records.size(); offset += HealthRecordStore.PAGE_SIZE) {
+            int end = Math.min(records.size(), offset + HealthRecordStore.PAGE_SIZE);
+            List<HealthRecord> chunk = records.subList(offset, end);
+            String[] recordIds = new String[chunk.size()];
+            int[] revisions = new int[chunk.size()];
+            for (int i = 0; i < chunk.size(); i++) {
+                HealthRecord record = chunk.get(i);
+                recordIds[i] = record.recordId;
+                revisions[i] = record.revision;
+            }
+            checkAccount.run();
+            try {
+                total += transport.ackBatch(account, recordIds, revisions);
+            } catch (IllegalArgumentException unsupported) {
+                for (HealthRecord record : chunk) {
+                    checkAccount.run();
+                    total += transport.ackSingle(account, record.recordId, record.revision);
+                }
+            }
+        }
+        return total;
+    }
+
+    private int callAckBatch(String account, String[] recordIds, int[] revisions) {
+        Bundle receipt = new Bundle();
+        receipt.putString("account", account);
+        receipt.putStringArray("recordIds", recordIds);
+        receipt.putIntArray("revisions", revisions);
+        boolean notified = false;
+        trigger.beginSelfAck();
+        try {
+            Bundle result = context.getContentResolver().call(HealthQueueProvider.URI, "ackBatch", null, receipt);
+            if (result == null) throw new IllegalStateException("IMPORT_RECEIPT_UNAVAILABLE");
+            int count = result.getInt("acknowledged", 0);
+            notified = count > 0;
+            return count;
+        } finally {
+            if (trigger.endSelfAck(notified, SystemClock.elapsedRealtime())) worker.post(work);
+        }
+    }
+
+    private int callAckSingle(String account, String recordId, int revision) {
+        Bundle receipt = new Bundle();
+        receipt.putString("account", account);
+        receipt.putString("recordId", recordId);
+        receipt.putInt("revision", revision);
+        boolean notified = false;
+        trigger.beginSelfAck();
+        try {
+            Bundle result = context.getContentResolver().call(HealthQueueProvider.URI, "ack", null, receipt);
+            if (result == null) throw new IllegalStateException("IMPORT_RECEIPT_UNAVAILABLE");
+            int count = result.getInt("acknowledged", 0);
+            notified = count > 0;
+            return count;
+        } finally {
+            if (trigger.endSelfAck(notified, SystemClock.elapsedRealtime())) worker.post(work);
+        }
+    }
+
+    private int callReleaseUnsupported(String account, HealthRecord record) {
+        Bundle receipt = new Bundle();
+        receipt.putString("account", account);
+        receipt.putString("recordId", record.recordId);
+        receipt.putInt("revision", record.revision);
+        boolean notified = false;
+        trigger.beginSelfAck();
+        try {
+            Bundle result = context.getContentResolver().call(HealthQueueProvider.URI,
+                    "releaseUnsupported", null, receipt);
+            if (result == null) throw new IllegalStateException("IMPORT_RECEIPT_UNAVAILABLE");
+            int count = result.getInt("released", 0);
+            notified = count > 0;
+            return count;
+        } finally {
+            if (trigger.endSelfAck(notified, SystemClock.elapsedRealtime())) worker.post(work);
         }
     }
     /** Rows stored under the bridge id are not visible once the band is addressed by MAC. */
@@ -899,9 +999,111 @@ public final class OHealthHealthImportHook {
     }
 
 
-    private void requireAccount(String expected, long epoch) throws Exception {
+    private void requireAccount(String expected, long epoch) {
         if (!expected.equals(host.account()) || accountEpoch.get() != epoch) {
             throw new SecurityException("IMPORT_ACCOUNT_CHANGED");
+        }
+    }
+
+    /** Coalesces import triggers and suppresses self-triggered notifyChange echoes from our own ACKs. */
+    static final class ImportTrigger {
+        static final long SUPPRESS_WINDOW_MS = 5_000L;
+        private boolean scheduled;
+        private boolean running;
+        private boolean rerunRequested;
+        private int selfAckDepth;
+        private int uriDuringAck;
+        private int recordsDuringAck;
+        private int suppressUri;
+        private int suppressRecords;
+        private long suppressUntilMs;
+
+        synchronized boolean request() {
+            if (running) {
+                rerunRequested = true;
+                return false;
+            }
+            if (scheduled) return false;
+            scheduled = true;
+            return true;
+        }
+
+        synchronized boolean onProviderChange(boolean recordsUri, long nowMs) {
+            if (selfAckDepth > 0) {
+                if (recordsUri) recordsDuringAck++;
+                else uriDuringAck++;
+                return false;
+            }
+            if (nowMs > suppressUntilMs) {
+                suppressUri = 0;
+                suppressRecords = 0;
+            }
+            if (recordsUri) {
+                if (suppressRecords > 0) {
+                    suppressRecords--;
+                    return false;
+                }
+            } else {
+                if (suppressUri > 0) {
+                    suppressUri--;
+                    return false;
+                }
+            }
+            return request();
+        }
+
+        synchronized void beginRun() {
+            scheduled = false;
+            running = true;
+            rerunRequested = false;
+        }
+
+        synchronized boolean finishRun(boolean retryScheduled) {
+            running = false;
+            if (retryScheduled) {
+                scheduled = true;
+                rerunRequested = false;
+                return false;
+            }
+            if (rerunRequested) {
+                rerunRequested = false;
+                scheduled = true;
+                return true;
+            }
+            return false;
+        }
+
+        synchronized void beginSelfAck() {
+            if (selfAckDepth == 0) {
+                uriDuringAck = 0;
+                recordsDuringAck = 0;
+            }
+            selfAckDepth++;
+        }
+
+        synchronized boolean endSelfAck(boolean notified, long nowMs) {
+            if (selfAckDepth <= 0) return false;
+            selfAckDepth--;
+            int expected = notified ? 1 : 0;
+            int extraUri = Math.max(0, uriDuringAck - expected);
+            int extraRecords = Math.max(0, recordsDuringAck - expected);
+            int remainUri = Math.max(0, expected - uriDuringAck);
+            int remainRecords = Math.max(0, expected - recordsDuringAck);
+            uriDuringAck = 0;
+            recordsDuringAck = 0;
+            if (remainUri > 0 || remainRecords > 0) {
+                if (nowMs > suppressUntilMs) {
+                    suppressUri = 0;
+                    suppressRecords = 0;
+                }
+                suppressUri += remainUri;
+                suppressRecords += remainRecords;
+                suppressUntilMs = nowMs + SUPPRESS_WINDOW_MS;
+            }
+            if (extraUri > 0 || extraRecords > 0) {
+                return request();
+            }
+            return false;
         }
     }
 

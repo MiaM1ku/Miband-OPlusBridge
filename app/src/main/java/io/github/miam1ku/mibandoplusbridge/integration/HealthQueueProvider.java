@@ -31,9 +31,49 @@ public final class HealthQueueProvider extends ContentProvider {
     public static final Uri STEP_REPAIRED_URI = Uri.parse("content://" + AUTHORITY + "/step-repaired");
     private static final String HOST = "com.heytap.health";
     private static final String[] COLUMNS = {"recordId", "revision", "record"};
-    private HealthRecordStore store;
+    private volatile HealthRecordStore store;
     private String proposedFingerprint;
     private long proposedAtMs;
+
+    /** Pure-Java helpers kept in a nested class so JVM unit tests do not initialize Android Uri statics. */
+    static final class Operations {
+        @FunctionalInterface
+        interface BatchAckStore {
+            int acknowledgeBatch(String account, String[] recordIds, int[] revisions);
+        }
+
+        static int handleAckBatch(boolean self, java.util.Set<String> keys, String account,
+                String[] recordIds, int[] revisions, BatchAckStore ackStore, Runnable onChanged) {
+            if (self) throw new SecurityException("OHEALTH_CALLER_REQUIRED");
+            if (keys == null || !keys.equals(java.util.Set.of("account", "recordIds", "revisions"))) {
+                throw new IllegalArgumentException("HEALTH_RECEIPT_REQUIRED");
+            }
+            if (recordIds == null || revisions == null || recordIds.length != revisions.length
+                    || recordIds.length > HealthRecordStore.PAGE_SIZE) {
+                throw new IllegalArgumentException("INVALID_HEALTH_RECEIPT");
+            }
+            int removed = ackStore.acknowledgeBatch(account, recordIds, revisions);
+            if (removed > 0) onChanged.run();
+            return removed;
+        }
+
+        static void requireStepRequestIdentity(Request request, String account, String device, String address) {
+            if (account == null || !account.equals(request.accountHash())
+                    || device == null || !device.equals(request.queuedDevice())
+                    || address == null || !address.equals(request.nativeDevice())) {
+                throw new SecurityException("STEP_AUDIT_IDENTITY_CHANGED");
+            }
+        }
+
+        static void validateStepRequests(java.util.List<Request> requests, String account, String device,
+                String address, Runnable checkCollectionReady) {
+            if (requests.isEmpty()) return;
+            for (Request request : requests) {
+                requireStepRequestIdentity(request, account, device, address);
+            }
+            checkCollectionReady.run();
+        }
+    }
 
     @Override public boolean onCreate() {
         store = new HealthRecordStore(getContext());
@@ -75,7 +115,7 @@ public final class HealthQueueProvider extends ContentProvider {
         }
     }
 
-    @Override public synchronized Cursor query(Uri uri, String[] projection, String selection,
+    @Override public Cursor query(Uri uri, String[] projection, String selection,
                                   String[] selectionArgs, String sortOrder) {
         requireCaller();
         requireUnlocked();
@@ -197,6 +237,16 @@ public final class HealthQueueProvider extends ContentProvider {
                 result.putInt("acknowledged", removed);
                 return result;
             }
+            case "ackBatch": {
+                int removed = Operations.handleAckBatch(self, extras == null ? null : extras.keySet(),
+                        extras == null ? null : extras.getString("account"),
+                        extras == null ? null : extras.getStringArray("recordIds"),
+                        extras == null ? null : extras.getIntArray("revisions"),
+                        store::acknowledgeBatch, this::notifyRecordsChanged);
+                Bundle result = status("HEALTH_ACKNOWLEDGED");
+                result.putInt("acknowledged", removed);
+                return result;
+            }
             case "releaseUnsupported": {
                 if (self) throw new SecurityException("OHEALTH_CALLER_REQUIRED");
                 if (extras == null || !extras.keySet().equals(java.util.Set.of("account", "recordId", "revision"))) {
@@ -253,12 +303,17 @@ public final class HealthQueueProvider extends ContentProvider {
         if (!band.isRegistered() || device.isBlank() || account == null) {
             throw new SecurityException("STEP_AUDIT_COLLECTION_REQUIRED");
         }
+        String address = "approveStepAudit".equals(method) ? null : band.address();
         StepAggregateAuditStore audits = new StepAggregateAuditStore(getContext());
         try {
             if ("stepAudits".equals(method)) {
+                var list = audits.entries(account, device);
+                java.util.List<Request> requests = new java.util.ArrayList<>(list.size());
+                for (StepAggregateAuditStore.Entry entry : list) requests.add(entry.request());
+                Operations.validateStepRequests(requests, account, device, address,
+                        () -> requireCollectionReady(device));
                 JSONArray entries = new JSONArray();
-                for (StepAggregateAuditStore.Entry entry : audits.entries(account, device)) {
-                    requireStepRequest(entry.request());
+                for (StepAggregateAuditStore.Entry entry : list) {
                     JSONObject item = new JSONObject().put("request", entry.request().toJson())
                             .put("approved", entry.approved());
                     if (entry.review() != null) item.put("review", entry.review().toJson());
@@ -284,12 +339,12 @@ public final class HealthQueueProvider extends ContentProvider {
                 }
                 JSONArray encoded = new JSONArray(extras.getString("requests", "[]"));
                 if (encoded.length() > 31) throw new IllegalArgumentException("STEP_AUDIT_LIMIT");
-                java.util.List<Request> requests = new java.util.ArrayList<>();
+                java.util.List<Request> requests = new java.util.ArrayList<>(encoded.length());
                 for (int i = 0; i < encoded.length(); i++) {
-                    Request request = Request.fromJson(encoded.getJSONObject(i));
-                    requireStepRequest(request);
-                    requests.add(request);
+                    requests.add(Request.fromJson(encoded.getJSONObject(i)));
                 }
+                Operations.validateStepRequests(requests, account, device, address,
+                        () -> requireCollectionReady(device));
                 if (audits.schedule(requests)) {
                     getContext().getContentResolver().notifyChange(STEP_AUDITS_URI, null);
                     getContext().getContentResolver().notifyChange(STEP_REVIEWS_URI, null);
@@ -301,7 +356,8 @@ public final class HealthQueueProvider extends ContentProvider {
                 throw new IllegalArgumentException("STEP_AUDIT_PAYLOAD_REQUIRED");
             }
             Request request = Request.fromJson(new JSONObject(extras.getString("request", "")));
-            requireStepRequest(request);
+            Operations.requireStepRequestIdentity(request, account, device, address);
+            requireCollectionReady(device);
             StepAggregateReview review = extras.containsKey("review")
                     ? StepAggregateReview.fromJson(new JSONObject(extras.getString("review", ""))) : null;
             if ("completeStepAudit".equals(method)) {
@@ -320,17 +376,6 @@ public final class HealthQueueProvider extends ContentProvider {
         } catch (org.json.JSONException invalid) {
             throw new IllegalArgumentException("STEP_AUDIT_PAYLOAD_INVALID", invalid);
         }
-    }
-
-    private void requireStepRequest(Request request) {
-        String account = store.confirmedAccountHash();
-        var band = new BandStateRepository(getContext());
-        String device = LocalPrefs.open(getContext(), "band-state").getString("deviceId", "");
-        if (account == null || !account.equals(request.accountHash()) || !band.isRegistered()
-                || !device.equals(request.queuedDevice()) || !band.address().equals(request.nativeDevice())) {
-            throw new SecurityException("STEP_AUDIT_IDENTITY_CHANGED");
-        }
-        requireCollectionReady(device);
     }
 
     private void notifyRecordsChanged() {

@@ -18,14 +18,31 @@ import org.json.JSONObject;
 /** CE measurement history, revision ledger, bounded outbox and durable archive ownership. */
 public final class HealthRecordStore extends SQLiteOpenHelper {
     public static final int PAGE_SIZE = 200;
+    static final int SCHEMA_VERSION = 3;
+    static final String INDEX_MEASUREMENTS_PAGE =
+            "CREATE INDEX IF NOT EXISTS measurements_page ON measurements("
+            + "account_hash, device_id, kind, record_id, start_ms, end_ms)";
+    static final String INDEX_MEASUREMENTS_DEVICE_SLEEP =
+            "CREATE INDEX IF NOT EXISTS measurements_device_sleep ON measurements("
+            + "device_id, kind, record_id, start_ms, end_ms)";
     private static final int MAX_RECORDS = 32768;
     private static final long MAX_BYTES = 64L * 1024 * 1024;
     private static final int MAX_RECORD_BYTES = 8192;
     /** Serializes write transactions across independent helper instances in the same process. */
     private static final Object WRITE_LOCK = new Object();
 
+    @FunctionalInterface
+    interface SqlExecutor {
+        void execSQL(String sql);
+    }
+
+    @FunctionalInterface
+    interface ReceiptDeleter {
+        int delete(String accountHash, String recordId, int revision);
+    }
+
     public HealthRecordStore(Context context) {
-        super(requireCredentialProtected(context), "health-outbox.db", null, 2);
+        super(requireCredentialProtected(context), "health-outbox.db", null, SCHEMA_VERSION);
         setWriteAheadLoggingEnabled(true);
     }
 
@@ -47,6 +64,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
                 + "device_id TEXT NOT NULL, last_fingerprint TEXT NOT NULL, last_revision INTEGER NOT NULL, "
                 + "PRIMARY KEY(account_hash, record_id))");
         createHistory(db);
+        createMeasurementPageIndexes(db::execSQL);
     }
 
     private static void createOutbox(SQLiteDatabase db) {
@@ -68,9 +86,29 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX files_replay ON files(account_hash, parse_status, captured_at_ms)");
     }
 
+    static void createMeasurementPageIndexes(SqlExecutor db) {
+        db.execSQL(INDEX_MEASUREMENTS_PAGE);
+        db.execSQL(INDEX_MEASUREMENTS_DEVICE_SLEEP);
+    }
+
+    static void runUpgrade(int oldVersion, int newVersion, Runnable v1ToV2, SqlExecutor db) {
+        if (oldVersion < 1 || newVersion > SCHEMA_VERSION || oldVersion >= newVersion) {
+            throw new IllegalStateException("HEALTH_OUTBOX_MIGRATION_REQUIRED");
+        }
+        if (oldVersion < 2 && newVersion >= 2) {
+            v1ToV2.run();
+        }
+        if (oldVersion < 3 && newVersion >= 3) {
+            createMeasurementPageIndexes(db);
+        }
+    }
+
     /** SQLiteOpenHelper runs this entire migration and version change in its upgrade transaction. */
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion != 1 || newVersion != 2) throw new IllegalStateException("HEALTH_OUTBOX_MIGRATION_REQUIRED");
+        runUpgrade(oldVersion, newVersion, () -> upgradeV1ToV2(db), db::execSQL);
+    }
+
+    private static void upgradeV1ToV2(SQLiteDatabase db) {
         db.execSQL("ALTER TABLE records RENAME TO records_v1");
         createOutbox(db);
         createHistory(db);
@@ -113,7 +151,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     }
 
     /** Unsent archives and the outbox follow the current account. Stored measurements stay put. */
-    public synchronized void confirmAccountHash(String hash) {
+    public void confirmAccountHash(String hash) {
         if (hash == null || !hash.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("ACCOUNT_HASH_INVALID");
         synchronized (WRITE_LOCK) {
             SQLiteDatabase db = getWritableDatabase();
@@ -142,14 +180,14 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
         }
     }
 
-    public synchronized String accountState() {
+    public String accountState() {
         try (Cursor binding = getReadableDatabase().rawQuery("SELECT paused FROM binding WHERE id=1", null)) {
             if (!binding.moveToFirst()) return "ACCOUNT_UNCONFIRMED";
             return binding.getInt(0) == 0 ? "ACCOUNT_CONFIRMED" : "OHEALTH_ACCOUNT_CHANGED";
         }
     }
 
-    public synchronized String confirmedAccountHash() {
+    public String confirmedAccountHash() {
         return confirmedAccountHash(getReadableDatabase());
     }
 
@@ -169,7 +207,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     public record ArchivedFile(String fileHash, String deviceId, String firmware, long capturedAtMs,
             String accountHash, int nextRecordIndex, String parseStatus, int recordCount) {}
 
-    public synchronized EnqueueResult enqueueMeasurement(Measurement measurement) {
+    public EnqueueResult enqueueMeasurement(Measurement measurement) {
         synchronized (WRITE_LOCK) {
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransaction();
@@ -184,7 +222,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     }
 
     /** One transaction covers deduplication, history, ledger, replacement outbox and replay cursor. */
-    public synchronized EnqueueResult enqueueArchivedMeasurement(String fileHash, int expectedIndex,
+    public EnqueueResult enqueueArchivedMeasurement(String fileHash, int expectedIndex,
             Measurement measurement) {
         requireHash(fileHash);
         synchronized (WRITE_LOCK) {
@@ -298,7 +336,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     }
 
     /** Any real OHealth account becomes the write target. A blank or tourist id leaves collection running. */
-    public synchronized boolean authorizedAccount(String account) {
+    public boolean authorizedAccount(String account) {
         if (account == null || account.isBlank() || account.length() > 512 || "com.heytap.health".equals(account)) {
             return false;
         }
@@ -313,18 +351,41 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
         return true;
     }
 
-    public synchronized Cursor pending(String account) {
+    public Cursor pending(String account) {
         if (!authorizedAccount(account)) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
         return getReadableDatabase().rawQuery("SELECT record_id AS recordId, revision, payload AS record "
                 + "FROM records WHERE account_hash=? AND account_hash=(SELECT account_hash FROM binding WHERE id=1 AND paused=0) "
                 + "ORDER BY rowid LIMIT " + PAGE_SIZE, new String[]{hashAccount(account)});
     }
 
-    public synchronized int acknowledge(String account, String recordId, int revision) {
-        if (!authorizedAccount(account)) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
+    static void validateReceipt(String recordId, int revision) {
         if (recordId == null || recordId.isBlank() || recordId.length() > 256 || revision <= 0) {
             throw new IllegalArgumentException("INVALID_HEALTH_RECEIPT");
         }
+    }
+
+    static void validateReceiptBatch(String[] recordIds, int[] revisions) {
+        if (recordIds == null || revisions == null || recordIds.length != revisions.length
+                || recordIds.length > PAGE_SIZE) {
+            throw new IllegalArgumentException("INVALID_HEALTH_RECEIPT");
+        }
+        for (int i = 0; i < recordIds.length; i++) {
+            validateReceipt(recordIds[i], revisions[i]);
+        }
+    }
+
+    static int deleteReceiptBatch(String accountHash, String[] recordIds, int[] revisions,
+            ReceiptDeleter deleter) {
+        int removed = 0;
+        for (int i = 0; i < recordIds.length; i++) {
+            removed += deleter.delete(accountHash, recordIds[i], revisions[i]);
+        }
+        return removed;
+    }
+
+    public int acknowledge(String account, String recordId, int revision) {
+        if (!authorizedAccount(account)) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
+        validateReceipt(recordId, revision);
         synchronized (WRITE_LOCK) {
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransaction();
@@ -340,11 +401,32 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
             }
         }
     }
-    public synchronized int releaseUnsupported(String account, String recordId, int revision) throws JSONException {
+
+    public int acknowledgeBatch(String account, String[] recordIds, int[] revisions) {
         if (!authorizedAccount(account)) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
-        if (recordId == null || recordId.isBlank() || recordId.length() > 256 || revision <= 0) {
-            throw new IllegalArgumentException("INVALID_HEALTH_RECEIPT");
+        validateReceiptBatch(recordIds, revisions);
+        if (recordIds.length == 0) return 0;
+        String hash = hashAccount(account);
+        synchronized (WRITE_LOCK) {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                if (!hash.equals(requireConfirmedAccount(db))) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
+                int removed = deleteReceiptBatch(hash, recordIds, revisions,
+                        (accountHash, recordId, revision) -> db.delete("records",
+                                "account_hash=? AND record_id=? AND revision=?",
+                                new String[]{accountHash, recordId, Integer.toString(revision)}));
+                db.setTransactionSuccessful();
+                return removed;
+            } finally {
+                db.endTransaction();
+            }
         }
+    }
+
+    public int releaseUnsupported(String account, String recordId, int revision) throws JSONException {
+        if (!authorizedAccount(account)) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
+        validateReceipt(recordId, revision);
         synchronized (WRITE_LOCK) {
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransaction();
@@ -371,18 +453,18 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     }
 
 
-    public synchronized Cursor records(String account, String deviceId, String kind, long startMs, long endMs, String after) {
+    public Cursor records(String account, String deviceId, String kind, long startMs, long endMs, String after) {
         if (!authorizedAccount(account)) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
         if (isDeviceSleep(kind)) return deviceSleep(deviceId, kind, startMs, endMs, after);
         return measurements(hashAccount(account), deviceId, kind, startMs, endMs, after);
     }
 
-    public synchronized Cursor localMeasurements(String deviceId, String kind, long startMs, long endMs, String after) {
-        requireConfirmedAccount(getReadableDatabase());
+    public Cursor localMeasurements(String deviceId, String kind, long startMs, long endMs, String after) {
+        String account = requireConfirmedAccount(getReadableDatabase());
         if (isDeviceSleep(kind)) return deviceSleep(deviceId, kind, startMs, endMs, after);
-        return measurements(requireConfirmedAccount(getReadableDatabase()), deviceId, kind, startMs, endMs, after);
+        return measurements(account, deviceId, kind, startMs, endMs, after);
     }
-    public synchronized List<Measurement> storedSteps(String deviceId, long dayStart, long dayEnd) throws JSONException {
+    public List<Measurement> storedSteps(String deviceId, long dayStart, long dayEnd) throws JSONException {
         ArrayList<Measurement> found = new ArrayList<>();
         for (String kind : new String[] {"steps_day", "steps_interval"}) {
             storedMeasurements(deviceId, kind, dayStart, dayEnd, found);
@@ -394,7 +476,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
      * Every stored measurement of one kind in a window, as the normalized record it was written
      * as. The {@code measurements} payload is a {@link HealthRecord}, not a parser measurement.
      */
-    public synchronized List<HealthRecord> storedRecords(String deviceId, String kind,
+    public List<HealthRecord> storedRecords(String deviceId, String kind,
             long startMs, long endMs) throws JSONException {
         ArrayList<HealthRecord> found = new ArrayList<>();
         String after = "";
@@ -470,14 +552,14 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
                 new String[]{account, deviceId, kind, Long.toString(endMs), Long.toString(startMs), after == null ? "" : after});
     }
 
-    public synchronized boolean hasCapacity() {
+    public boolean hasCapacity() {
         try (Cursor totals = getReadableDatabase().rawQuery("SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM records", null)) {
             totals.moveToFirst();
             return totals.getInt(0) < MAX_RECORDS && totals.getLong(1) < MAX_BYTES;
         }
     }
 
-    public synchronized int count() {
+    public int count() {
         String account = confirmedAccountHash();
         if (account == null) return 0;
         try (Cursor cursor = getReadableDatabase().rawQuery("SELECT COUNT(*) FROM records WHERE account_hash=?",
@@ -492,7 +574,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     }
 
     /** RawFitnessFileStore calls this only after the raw bytes have been durably committed. */
-    synchronized void indexFile(String hash, String deviceId, String firmware, long capturedAtMs,
+    void indexFile(String hash, String deviceId, String firmware, long capturedAtMs,
             String parseStatus, int recordCount) {
         requireHash(hash);
         if (deviceId == null || deviceId.isBlank() || deviceId.length() > 128 || capturedAtMs < 0
@@ -533,7 +615,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
      * A parsed file gained a record an older parser did not produce. Only the count grows, so a
      * replay resumes at the new index instead of restarting the whole file.
      */
-    public synchronized boolean extendParsedRecordCount(String hash, int recordCount) {
+    public boolean extendParsedRecordCount(String hash, int recordCount) {
         requireHash(hash);
         if (recordCount < 1) return false;
         ContentValues values = new ContentValues(1);
@@ -546,7 +628,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     }
 
     /** A rejected file gained a parser. The cursor stays where it already moved. */
-    synchronized boolean promoteRejectedFile(String hash, int recordCount) {
+    boolean promoteRejectedFile(String hash, int recordCount) {
         requireHash(hash);
         if (recordCount < 1) return false;
         synchronized (WRITE_LOCK) {
@@ -579,7 +661,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
      * Write this file's stages for {@code owned} intervals, then drop any other stages there.
      * Caller passes only intervals the newest analysis still owns.
      */
-    public synchronized int retainSleepStages(String deviceId, List<Measurement> parsed,
+    public int retainSleepStages(String deviceId, List<Measurement> parsed,
             List<SleepStageAlign.Interval> owned) {
         if (deviceId == null || deviceId.isBlank() || parsed == null || owned == null || owned.isEmpty()) return 0;
         List<Measurement> stages = new ArrayList<>();
@@ -633,7 +715,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     public record StressGap(String deviceId, long startMs, long endMs) {}
 
     /** Continuous stress 0 is an empty minute, not a reading. Ranges are [start, end). */
-    public synchronized List<StressGap> unmeasuredStress(String account) {
+    public List<StressGap> unmeasuredStress(String account) {
         if (!authorizedAccount(account)) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
         String hash = hashAccount(account);
         if (!hash.equals(requireConfirmedAccount(getReadableDatabase()))) {
@@ -664,7 +746,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
         return gaps;
     }
 
-    public synchronized int forgetUnmeasuredStress(String account) {
+    public int forgetUnmeasuredStress(String account) {
         if (!authorizedAccount(account)) throw new SecurityException("HEALTH_ACCOUNT_NOT_CONFIRMED");
         synchronized (WRITE_LOCK) {
             SQLiteDatabase db = getWritableDatabase();
@@ -692,7 +774,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
         }
     }
 
-    public synchronized List<ArchivedFile> completedFiles() {
+    public List<ArchivedFile> completedFiles() {
         List<ArchivedFile> files = new ArrayList<>();
         String account = confirmedAccountHash();
         if (account == null) return files;
@@ -706,7 +788,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
         return files;
     }
 
-    public synchronized List<ArchivedFile> replayFiles(int limit) {
+    public List<ArchivedFile> replayFiles(int limit) {
         if (limit < 1 || limit > PAGE_SIZE) throw new IllegalArgumentException("INVALID_HISTORY_PAGE_SIZE");
         List<ArchivedFile> files = new ArrayList<>(limit);
         String account = confirmedAccountHash();
@@ -721,7 +803,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
         return files;
     }
     /** Oldest finished archives first. Pending and unparsed files stay, so replay can still finish. */
-    synchronized List<String> finishedFileHashes(int limit) {
+    List<String> finishedFileHashes(int limit) {
         if (limit < 1) throw new IllegalArgumentException("INVALID_HISTORY_PAGE_SIZE");
         List<String> hashes = new ArrayList<>();
         try (Cursor rows = getReadableDatabase().rawQuery("SELECT file_hash FROM files "
@@ -733,7 +815,7 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     }
 
     /** Removes the index row only. The caller deletes the raw bytes after this commits. */
-    synchronized boolean dropFinishedFile(String hash) {
+    boolean dropFinishedFile(String hash) {
         requireHash(hash);
         synchronized (WRITE_LOCK) {
             SQLiteDatabase db = getWritableDatabase();
@@ -751,14 +833,14 @@ public final class HealthRecordStore extends SQLiteOpenHelper {
     }
 
 
-    synchronized boolean isFileIndexed(String hash) {
+    boolean isFileIndexed(String hash) {
         requireHash(hash);
         try (Cursor row = getReadableDatabase().rawQuery("SELECT 1 FROM files WHERE file_hash=?", new String[]{hash})) {
             return row.moveToFirst();
         }
     }
 
-    public synchronized boolean ownsDeviceArchive(String deviceId) {
+    public boolean ownsDeviceArchive(String deviceId) {
         String account = confirmedAccountHash();
         if (account == null) return false;
         try (Cursor row = getReadableDatabase().rawQuery("SELECT 1 FROM files WHERE device_id=? AND account_hash=? LIMIT 1",

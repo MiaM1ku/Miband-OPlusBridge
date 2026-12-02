@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -32,6 +33,9 @@ import org.json.JSONObject;
 final class OHealthStepAggregateHook {
     private static final String PROCESS = "com.heytap.health:SportDaemonService";
     private static final String[] COLUMNS = {"recordId", "revision", "record"};
+    static final long MIN_REAUDIT_MS = 30_000L;
+    static final long EVIDENCE_PENDING_RECHECK_MS = 60 * 60_000L;
+    static final long FALLBACK_SCHEDULE_MS = 60 * 60_000L;
     private static OHealthStepAggregateHook installed;
     private final Context context;
     private final NativeAccess nativeAccess;
@@ -39,9 +43,22 @@ final class OHealthStepAggregateHook {
     private final Object scheduleLock = new Object();
     private long nextWakeMs = Long.MAX_VALUE;
     private final Runnable work = this::runScheduled;
-    private final Map<String, Long> lastAudit = new HashMap<>();
+    private final AtomicLong recordsGeneration = new AtomicLong();
+    private final Map<String, AuditCacheEntry> auditCache = new HashMap<>();
+    private final Map<String, Long> lastAttempt = new HashMap<>();
     private final Map<String, String> lastOutcome = new HashMap<>();
     private final ThreadLocal<Mutation> mutation = new ThreadLocal<>();
+
+    record AuditCacheEntry(Request request, long localMaxSteps, boolean approved, String result,
+            long auditedAtMs, long recordsGeneration) {}
+
+    enum AuditAction { RUN, SKIP, DEFER }
+
+    record AuditDecision(AuditAction action, long deferMs) {
+        static final AuditDecision RUN = new AuditDecision(AuditAction.RUN, 0L);
+        static final AuditDecision SKIP = new AuditDecision(AuditAction.SKIP, 0L);
+        static AuditDecision defer(long delayMs) { return new AuditDecision(AuditAction.DEFER, delayMs); }
+    }
 
     static synchronized void install(Context context, ClassLoader loader) throws Exception {
         if (installed != null || !PROCESS.equals(Application.getProcessName())) return;
@@ -87,6 +104,13 @@ final class OHealthStepAggregateHook {
                 new ContentObserver(worker) {
                     @Override public void onChange(boolean selfChange) { request(); }
                 });
+        HookRuntime.observe(context.getContentResolver(), HealthQueueProvider.RECORDS_URI, true,
+                new ContentObserver(worker) {
+                    @Override public void onChange(boolean selfChange) {
+                        recordsGeneration.incrementAndGet();
+                        request();
+                    }
+                });
     }
 
     private void request() { schedule(500); }
@@ -101,61 +125,122 @@ final class OHealthStepAggregateHook {
         }
     }
 
+    static long fallbackDelayMs(boolean hasEntries) {
+        return hasEntries ? FALLBACK_SCHEDULE_MS : -1L;
+    }
+
+    static long maxAggregateSteps(List<Map<String, String>> rows) {
+        long max = -1L;
+        for (Map<String, String> row : rows) {
+            if (aggregate(row)) {
+                long steps = Long.parseLong(row.get("total_steps"));
+                if (steps > max) max = steps;
+            }
+        }
+        return max;
+    }
+
+    static AuditDecision decideAudit(AuditCacheEntry cached, Long lastAttemptMs, Request request,
+            long localMaxSteps, boolean approved, boolean hasPersistedReview,
+            long nowMs, long currentRecordsGen) {
+        if (approved) return AuditDecision.RUN;
+        if (cached != null
+                && cached.request().equals(request)
+                && cached.approved() == approved
+                && cached.localMaxSteps() == localMaxSteps
+                && cached.recordsGeneration() == currentRecordsGen) {
+            if ("CONSISTENT".equals(cached.result())) {
+                if (!hasPersistedReview && localMaxSteps <= request.daySteps()) {
+                    return AuditDecision.SKIP;
+                }
+            } else {
+                long elapsed = nowMs - cached.auditedAtMs();
+                if (elapsed < EVIDENCE_PENDING_RECHECK_MS) {
+                    return AuditDecision.SKIP;
+                }
+            }
+        }
+        if (lastAttemptMs != null) {
+            long sinceAttempt = nowMs - lastAttemptMs;
+            if (sinceAttempt < MIN_REAUDIT_MS) {
+                return AuditDecision.defer(MIN_REAUDIT_MS - sinceAttempt);
+            }
+        }
+        return AuditDecision.RUN;
+    }
+
     private void runScheduled() {
         synchronized (scheduleLock) { nextWakeMs = Long.MAX_VALUE; }
-        try { auditPending(); }
+        boolean hasEntries = false;
+        try { hasEntries = auditPending(); }
         catch (SecurityException inactiveAccount) { }
         catch (Exception failure) {
             log("OHEALTH_STEP_AUDIT_PAUSED " + failure.getClass().getSimpleName());
-            schedule(30_000);
+            schedule(MIN_REAUDIT_MS);
         } finally {
-            // Re-audit unchanged requests too: native/cloud rows and provider readiness can change.
-            schedule(300_000);
+            long fallback = fallbackDelayMs(hasEntries);
+            if (fallback > 0) schedule(fallback);
         }
     }
 
-    private void auditPending() throws Exception {
+    private boolean auditPending() throws Exception {
         Bundle pending = context.getContentResolver().call(HealthQueueProvider.URI, "stepAudits", null, null);
-        if (pending == null) return;
+        if (pending == null) return false;
         JSONArray entries = new JSONArray(pending.getString("entries", "[]"));
-        if (entries.length() == 0) return;
+        if (entries.length() == 0) {
+            auditCache.clear();
+            lastAttempt.clear();
+            lastOutcome.clear();
+            return false;
+        }
         Object process = nativeAccess.existingProcess();
-        if (process == null) { schedule(5_000); return; }
+        if (process == null) { schedule(5_000); return true; }
+        Object db = nativeAccess.db.get(process);
         Set<String> currentKeys = new java.util.HashSet<>();
         for (int i = 0; i < entries.length(); i++) {
             currentKeys.add(Request.fromJson(entries.getJSONObject(i).getJSONObject("request")).key());
         }
-        lastAudit.keySet().retainAll(currentKeys);
+        auditCache.keySet().retainAll(currentKeys);
+        lastAttempt.keySet().retainAll(currentKeys);
         lastOutcome.keySet().retainAll(currentKeys);
         for (int i = 0; i < entries.length(); i++) {
             JSONObject entry = entries.getJSONObject(i);
             Request request = Request.fromJson(entry.getJSONObject("request"));
             boolean approved = entry.optBoolean("approved", false);
+            boolean hasPersistedReview = entry.has("review") && !entry.isNull("review");
             long now = android.os.SystemClock.elapsedRealtime();
-            long elapsed = now - lastAudit.getOrDefault(request.key(), -60_000L);
-            if (!approved && elapsed < 30_000) { schedule(30_000 - elapsed); continue; }
-            lastAudit.put(request.key(), now);
-            try { audit(process, request); }
-            catch (Exception failure) {
+            long currentRecordsGen = recordsGeneration.get();
+            try {
+                long localMaxSteps;
+                synchronized (process) {
+                    localMaxSteps = maxAggregateSteps(rows(db, request));
+                }
+                AuditDecision decision = decideAudit(auditCache.get(request.key()), lastAttempt.get(request.key()),
+                        request, localMaxSteps, approved, hasPersistedReview, now, currentRecordsGen);
+                if (decision.action() == AuditAction.SKIP) continue;
+                if (decision.action() == AuditAction.DEFER) {
+                    schedule(decision.deferMs());
+                    continue;
+                }
+                lastAttempt.put(request.key(), now);
+                AuditCacheEntry updated = audit(process, db, request, localMaxSteps, now, currentRecordsGen);
+                if (updated != null) auditCache.put(request.key(), updated);
+            } catch (Exception failure) {
                 log("OHEALTH_STEP_AUDIT_PAUSED date=" + request.date() + " " + failure.getClass().getSimpleName());
-                schedule(30_000);
+                schedule(MIN_REAUDIT_MS);
             }
         }
+        return true;
     }
 
-    private void audit(Object process, Request request) throws Exception {
-        Object db = nativeAccess.db.get(process);
-        boolean excessive;
-        synchronized (process) {
-            excessive = rows(db, request).stream().anyMatch(row -> aggregate(row)
-                    && Long.parseLong(row.get("total_steps")) > request.daySteps());
-        }
-        if (!excessive) {
+    private AuditCacheEntry audit(Object process, Object db, Request request, long localMaxSteps,
+            long nowMs, long recordsGen) throws Exception {
+        if (localMaxSteps <= request.daySteps()) {
             Bundle clear = new Bundle();
             clear.putString("request", request.toJson().toString());
             context.getContentResolver().call(HealthQueueProvider.URI, "reportStepAudit", null, clear);
             outcome(request, "CONSISTENT");
-            return;
+            return new AuditCacheEntry(request, localMaxSteps, false, "CONSISTENT", nowMs, recordsGen);
         }
         List<StepAggregateReview.SourceMinute> sources = sourceMinutes(request);
         StepAggregateReview review;
@@ -164,8 +249,11 @@ final class OHealthStepAggregateHook {
         report.putString("request", request.toJson().toString());
         if (review != null) report.putString("review", review.toJson().toString());
         Bundle permission = context.getContentResolver().call(HealthQueueProvider.URI, "reportStepAudit", null, report);
-        outcome(request, review == null ? "EVIDENCE_PENDING" : "REVIEW_" + review.fingerprint().substring(0, 12));
-        if (review == null || permission == null || !permission.getBoolean("approved", false)) return;
+        String result = review == null ? "EVIDENCE_PENDING" : "REVIEW_" + review.fingerprint().substring(0, 12);
+        outcome(request, result);
+        if (review == null || permission == null || !permission.getBoolean("approved", false)) {
+            return new AuditCacheEntry(request, localMaxSteps, false, result, nowMs, recordsGen);
+        }
         AtomicReference<Exception> failure = new AtomicReference<>();
         AtomicReference<List<Map<String, String>>> beforeCommit = new AtomicReference<>();
         synchronized (process) {
@@ -199,6 +287,7 @@ final class OHealthStepAggregateHook {
         }
         nativeAccess.refresh(context, request.account());
         log("OHEALTH_STEP_AGGREGATE_REPAIRED date=" + request.date() + " steps=" + review.expectedSteps());
+        return new AuditCacheEntry(request, maxAggregateSteps(readback), false, "CONSISTENT", nowMs, recordsGen);
     }
 
     private void repair(Object process, Object db, Request request, StepAggregateReview review) throws Exception {
