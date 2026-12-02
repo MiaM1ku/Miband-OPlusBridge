@@ -274,16 +274,16 @@ public final class PhoneCallMonitor implements AutoCloseable {
 
 
     private boolean eligible() {
-        return !closed && context.getSystemService(UserManager.class).isUserUnlocked()
-                && context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
-                && phoneStateAllowed()
-                && repository.isRegistered()
-                && "NATIVE".equals(io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, "ownership")
-                        .getString("mode", "OFFICIAL"))
-                && io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, "ownership")
-                        .getBoolean("ownsDisable", false)
-                && !io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, "ownership")
-                        .getBoolean("officialRestored", false);
+        if (closed || !context.getSystemService(UserManager.class).isUserUnlocked()
+                || context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
+                || !phoneStateAllowed()
+                || !repository.isRegistered()) {
+            return false;
+        }
+        var ownership = io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, "ownership");
+        return "NATIVE".equals(ownership.getString("mode", "OFFICIAL"))
+                && ownership.getBoolean("ownsDisable", false)
+                && !ownership.getBoolean("officialRestored", false);
     }
 
     private boolean phoneStateAllowed() {
@@ -295,11 +295,13 @@ public final class PhoneCallMonitor implements AutoCloseable {
 
     private void refreshNow(boolean freshSession) {
         if (closed) return;
-        if (!eligible() || !callsEnabled()) {
+        boolean eligible = eligible();
+        boolean enabled = callsEnabled();
+        if (!eligible || !enabled) {
             if (!BandLiveService.notificationSessionReady(context)) disconnectGate();
             gate.setEnabled(false);
             stopListening();
-            SessionLog.line(context, "CALL_MONITOR off eligible=" + eligible() + " enabled=" + callsEnabled());
+            SessionLog.line(context, "CALL_MONITOR off eligible=" + eligible + " enabled=" + enabled);
             return;
         }
         try {

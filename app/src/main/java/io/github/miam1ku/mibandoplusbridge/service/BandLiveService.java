@@ -122,6 +122,9 @@ public final class BandLiveService extends Service {
             new io.github.miam1ku.mibandoplusbridge.notify.NotifyDedupe();
     private static final io.github.miam1ku.mibandoplusbridge.notify.NotifyReplay HELD_NOTIFICATIONS =
             new io.github.miam1ku.mibandoplusbridge.notify.NotifyReplay();
+    static final long HELD_EXPIRE_INTERVAL_MS = 5_000L;
+    private final HeldExpiryScheduler heldExpiry = new HeldExpiryScheduler(
+            coordinator, HELD_NOTIFICATIONS::size, this::expireHeld, HELD_EXPIRE_INTERVAL_MS);
     private final io.github.miam1ku.mibandoplusbridge.notify.NotifyCoalescer notifyCoalescer =
             new io.github.miam1ku.mibandoplusbridge.notify.NotifyCoalescer();
     private final Object coalescerLock = new Object();
@@ -203,11 +206,8 @@ public final class BandLiveService extends Service {
     /** SPP needs the system bond. This keeps the re-pair budget for one bond loss. */
     private final BondRecovery bondRecovery = new BondRecovery();
     private boolean bondGaveUpLogged;
-    /** True while the notice offers the 重新配对 action after the single automatic ask. */
-    private volatile boolean bondRepairOffered;
-    /** The action on the currently posted notice, to keep the dedupe check honest. */
-    private boolean bondRepairShown;
-    private String noticeTitle = "";
+    /** Tracks foreground notice title, one-shot bond-repair action, and one-time channel setup. */
+    private final NoticeState noticeState = new NoticeState();
     private volatile SppDiagnosticClient client;
     private boolean receiverRegistered;
     private boolean dndReceiverRegistered;
@@ -812,10 +812,14 @@ public final class BandLiveService extends Service {
     private static java.util.concurrent.CompletionStage<Void> holdNotification(Context context,
             nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.XiaomiProto.Command command) {
         io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(context, "NOTIFY_HOLD");
-        return HELD_NOTIFICATIONS.add(command, android.os.SystemClock.elapsedRealtime());
+        var waiter = HELD_NOTIFICATIONS.add(command, android.os.SystemClock.elapsedRealtime());
+        BandLiveService live = instance;
+        if (live != null) live.heldExpiry.sync();
+        return waiter;
     }
 
     private void expireHeld() {
+        if (stopRequested) return;
         int expired = HELD_NOTIFICATIONS.expire(android.os.SystemClock.elapsedRealtime());
         if (expired > 0) io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(this,
                 "NOTIFY_DROP reason=expired count=" + expired);
@@ -826,7 +830,9 @@ public final class BandLiveService extends Service {
         int expired = HELD_NOTIFICATIONS.expire(now);
         if (expired > 0) io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(this,
                 "NOTIFY_DROP reason=expired count=" + expired);
-        for (var held : HELD_NOTIFICATIONS.poll(now)) deliverHeld(held);
+        var ready = HELD_NOTIFICATIONS.poll(now);
+        heldExpiry.sync();
+        for (var held : ready) deliverHeld(held);
     }
 
     private void deliverHeld(io.github.miam1ku.mibandoplusbridge.notify.NotifyReplay.Held held) {
@@ -1043,7 +1049,7 @@ public final class BandLiveService extends Service {
         }
         sleepArmedAtMs = sleepPauseOn ? armed : Long.MAX_VALUE;
         coordinator.scheduleAtFixedRate(this::tick, 1, 1, TimeUnit.MINUTES);
-        coordinator.scheduleAtFixedRate(this::expireHeld, 5, 5, TimeUnit.SECONDS);
+        heldExpiry.sync();
         try {
             IntentFilter bluetooth = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
             bluetooth.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
@@ -1083,6 +1089,7 @@ public final class BandLiveService extends Service {
             stopRequested = false;
             stopLock.notifyAll();
         }
+        heldExpiry.resume();
         if (intent != null && ACTION_SYNC.equals(intent.getAction())) syncRequested = true;
         long pendingManualAtMs = pendingManualSyncAtMs;
         pendingManualSyncAtMs = 0;
@@ -1115,9 +1122,7 @@ public final class BandLiveService extends Service {
     @Override public void onTaskRemoved(android.content.Intent rootIntent) {
         if (stopRequested || !mayWake(this)) return;
         io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(this, "TASK_REMOVED keep");
-        String title = noticeTitle == null || noticeTitle.isBlank() ? "正在连接手环" : noticeTitle;
-        noticeTitle = null;
-        show(title);
+        show(noticeState.invalidateTitleForTaskRemoved("正在连接手环"));
         io.github.miam1ku.mibandoplusbridge.notify.BandNotificationListener.ensureEnabled(this);
         synchronized (stopLock) {
             retryNow = true;
@@ -1130,6 +1135,7 @@ public final class BandLiveService extends Service {
             stopRequested = true;
             stopLock.notifyAll();
         }
+        heldExpiry.stop();
         int dropped = HELD_NOTIFICATIONS.failAll(new IllegalStateException("NOTIFICATION_SESSION_UNAVAILABLE"));
         if (dropped > 0) io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(this,
                 "NOTIFY_DROP reason=stopped count=" + dropped);
@@ -2050,10 +2056,10 @@ public final class BandLiveService extends Service {
     private String statusCopy(String status) {
         if ("OFFICIAL_PAIRING_REQUIRED".equals(status)) {
             boolean gaveUp = bondRecovery.gaveUp();
-            bondRepairOffered = gaveUp;
+            noticeState.setBondRepairOffered(gaveUp);
             return BondRecovery.notice(gaveUp);
         }
-        bondRepairOffered = false;
+        noticeState.setBondRepairOffered(false);
         return retryable(status) ? "正在重连" : "稍后自动重连";
     }
 
@@ -2609,30 +2615,137 @@ public final class BandLiveService extends Service {
     }
 
     private void show(String title) {
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        NotificationChannel channel = new NotificationChannel(CHANNEL, "手环连接", NotificationManager.IMPORTANCE_LOW);
-        channel.setShowBadge(false);
-        manager.createNotificationChannel(channel);
-        Notification.Builder notice = new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                .setContentTitle(title)
-                .setOnlyAlertOnce(true)
-                .setOngoing(true);
-        // One shot: the action rides only on the notice that statusCopy just produced.
-        boolean offered = bondRepairOffered;
-        bondRepairOffered = false;
-        if (offered) {
-            Intent repair = new Intent(this, BandLiveService.class).setAction(ACTION_REPAIR);
-            notice.addAction(new Notification.Action.Builder(null, "重新配对",
-                    android.app.PendingIntent.getService(this, 0, repair,
-                            android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT))
-                    .build());
+        noticeState.update(title, () -> {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            NotificationChannel channel = new NotificationChannel(CHANNEL, "手环连接", NotificationManager.IMPORTANCE_LOW);
+            channel.setShowBadge(false);
+            manager.createNotificationChannel(channel);
+        }, offered -> {
+            Notification.Builder notice = new Notification.Builder(this, CHANNEL)
+                    .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                    .setContentTitle(title)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(true);
+            if (offered) {
+                Intent repair = new Intent(this, BandLiveService.class).setAction(ACTION_REPAIR);
+                notice.addAction(new Notification.Action.Builder(null, "重新配对",
+                        android.app.PendingIntent.getService(this, 0, repair,
+                                android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT))
+                        .build());
+            }
+            startForeground(NOTICE, notice.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        });
+    }
+
+    static final class HeldExpiryScheduler {
+        private final Object lock = new Object();
+        private final java.util.concurrent.ScheduledExecutorService scheduler;
+        private final java.util.function.IntSupplier pendingCount;
+        private final Runnable onExpire;
+        private final long intervalMs;
+        private java.util.concurrent.ScheduledFuture<?> task;
+        private boolean stopped;
+        private long generation;
+
+        HeldExpiryScheduler(java.util.concurrent.ScheduledExecutorService scheduler,
+                java.util.function.IntSupplier pendingCount, Runnable onExpire, long intervalMs) {
+            this.scheduler = scheduler;
+            this.pendingCount = pendingCount;
+            this.onExpire = onExpire;
+            this.intervalMs = intervalMs;
         }
-        Notification built = notice.build();
-        synchronized (this) {
-            if (title.equals(noticeTitle) && offered == bondRepairShown) return;
-            startForeground(NOTICE, built, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-            noticeTitle = title;
+
+        void sync() {
+            synchronized (lock) {
+                if (stopped || pendingCount.getAsInt() <= 0) {
+                    cancelLocked();
+                    return;
+                }
+                if (task != null && !task.isDone()) return;
+                scheduleLocked();
+            }
+        }
+
+        void stop() {
+            synchronized (lock) {
+                stopped = true;
+                cancelLocked();
+            }
+        }
+
+        void resume() {
+            synchronized (lock) {
+                stopped = false;
+                if (pendingCount.getAsInt() > 0 && (task == null || task.isDone())) {
+                    scheduleLocked();
+                }
+            }
+        }
+
+        boolean isScheduled() {
+            synchronized (lock) {
+                return task != null && !task.isDone();
+            }
+        }
+
+        private void run(long scheduledGen) {
+            synchronized (lock) {
+                if (stopped || scheduledGen != generation) return;
+                task = null;
+            }
+            try {
+                onExpire.run();
+            } finally {
+                sync();
+            }
+        }
+
+        private void scheduleLocked() {
+            long scheduledGen = ++generation;
+            try {
+                task = scheduler.schedule(() -> run(scheduledGen), intervalMs, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                task = null;
+            }
+        }
+
+        private void cancelLocked() {
+            generation++;
+            if (task != null) {
+                task.cancel(false);
+                task = null;
+            }
+        }
+    }
+
+    static final class NoticeState {
+        private boolean bondRepairOffered;
+        private boolean bondRepairShown;
+        private boolean channelCreated;
+        private String title = "";
+
+        synchronized void setBondRepairOffered(boolean offered) {
+            bondRepairOffered = offered;
+        }
+
+        synchronized String invalidateTitleForTaskRemoved(String fallback) {
+            String current = title == null || title.isBlank() ? fallback : title;
+            title = null;
+            return current;
+        }
+
+        synchronized void update(String nextTitle, Runnable createChannel,
+                java.util.function.Consumer<Boolean> postNotice) {
+            // One shot: the action rides only on the notice that statusCopy just produced.
+            boolean offered = bondRepairOffered;
+            bondRepairOffered = false;
+            if (nextTitle.equals(title) && offered == bondRepairShown) return;
+            if (!channelCreated) {
+                createChannel.run();
+                channelCreated = true;
+            }
+            postNotice.accept(offered);
+            title = nextTitle;
             bondRepairShown = offered;
         }
     }
@@ -2756,6 +2869,7 @@ public final class BandLiveService extends Service {
         }
         try { getContentResolver().unregisterContentObserver(zenMode); } catch (RuntimeException ignored) { }
         requestStop();
+        heldExpiry.stop();
         cancelCoalescedNotifications(new IllegalStateException("NOTIFICATION_SESSION_UNAVAILABLE"));
         calls.close();
         weatherSync.close();

@@ -24,12 +24,24 @@ import java.nio.charset.StandardCharsets;
  * fresh guard instead of leaving an orphan behind.</p>
  */
 final class RootFreezeGuard {
-    private static final long POLL_SECONDS = 5;
+    static final long POLL_SECONDS = 15;
     private static final Object LOCK = new Object();
     private static boolean started;
     private static Process process;
 
     private RootFreezeGuard() {}
+
+    static String guardScript(int pid, int uid) {
+        return "APP_PID=" + pid + "; APP_UID=" + uid + "; "
+                + "while kill -0 $APP_PID 2>/dev/null; do "
+                + "for f in /sys/fs/cgroup/apps/uid_$APP_UID/pid_*/cgroup.freeze; do "
+                + "[ -f \"$f\" ] || continue; "
+                + "v=; IFS= read -r v 2>/dev/null < \"$f\"; "
+                + "if [ \"$v\" = 1 ]; then "
+                + "p=${f%/cgroup.freeze}; "
+                + "echo 0 2>/dev/null > \"$f\" && echo thaw \"${p##*/}\"; "
+                + "fi; done; sleep " + POLL_SECONDS + "; done";
+    }
 
     /** Called from the service's root worker; {@code su} runs off the main thread. */
     static void start(Context context) {
@@ -41,13 +53,7 @@ final class RootFreezeGuard {
             if (started && process != null && isAlive(process)) return;
             started = true;
         }
-        String script = "APP_PID=" + pid + "; APP_UID=" + uid + "; "
-                + "while kill -0 $APP_PID 2>/dev/null; do "
-                + "for f in /sys/fs/cgroup/apps/uid_$APP_UID/pid_*/cgroup.freeze; do "
-                + "[ -f \"$f\" ] || continue; "
-                + "if [ \"$(cat \"$f\" 2>/dev/null)\" = 1 ]; then "
-                + "echo 0 > \"$f\" 2>/dev/null && echo thaw $(basename $(dirname \"$f\")); "
-                + "fi; done; sleep " + POLL_SECONDS + "; done";
+        String script = guardScript(pid, uid);
         try {
             Process spawned = new ProcessBuilder("su", "-c", script)
                     .redirectErrorStream(true).start();

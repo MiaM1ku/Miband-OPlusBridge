@@ -214,8 +214,9 @@ public final class BandNotificationListener extends NotificationListenerService 
         }
         Notification n = item.getNotification();
         Ranking ranking = new Ranking();
-        if (!admit(item, n, rankings, ranking)) {
-            skip(skipReason(item, n, rankings, ranking), item.getPackageName());
+        String reason = blockReason(item, n, rankings, ranking);
+        if (reason != null) {
+            skip(reason, item.getPackageName());
             hold.remove(item.getKey());
             relay.removed(item.getKey());
             return;
@@ -234,24 +235,40 @@ public final class BandNotificationListener extends NotificationListenerService 
         relay.posted(event);
     }
 
-    private boolean admit(StatusBarNotification item, Notification notification, RankingMap rankings, Ranking ranking) {
-        if (getPackageName().equals(item.getPackageName())) return false;
-        if (PhoneAlarmNotice.CLOCK.equals(item.getPackageName())) return false;
-        if (!NotifyAdmission.packageAllowed(settings.getStringSet("packages", Set.of()), item.getPackageName())) return false;
-        if (healthBlock(item, notification) != null) return false;
-        if (notification == null) return false;
-        if (notification.visibility == Notification.VISIBILITY_SECRET) return false;
-        if (rankings == null || !rankings.getRanking(item.getKey(), ranking)) return false;
-        if (ranking.getImportance() <= NotificationManager.IMPORTANCE_LOW) return false;
-        return true;
+    private String blockReason(StatusBarNotification item, Notification notification, RankingMap rankings, Ranking ranking) {
+        return blockReason(getPackageName(), item.getPackageName(),
+                settings.getStringSet("packages", Set.of()),
+                () -> healthBlock(item, notification),
+                notification != null,
+                notification != null && notification.visibility == Notification.VISIBILITY_SECRET,
+                () -> {
+                    if (rankings == null || !rankings.getRanking(item.getKey(), ranking)) return null;
+                    return ranking.getImportance();
+                });
+    }
+
+    static String blockReason(String selfPackage, String itemPackage, Set<String> allowedPackages,
+            java.util.function.Supplier<String> healthBlock, boolean hasNotification,
+            boolean secretVisibility, java.util.function.Supplier<Integer> importanceLookup) {
+        if (selfPackage.equals(itemPackage)) return "self";
+        if (PhoneAlarmNotice.CLOCK.equals(itemPackage)) return "clock";
+        if (!NotifyAdmission.packageAllowed(allowedPackages, itemPackage)) return "package";
+        String health = healthBlock.get();
+        if (health != null) return health;
+        if (!hasNotification) return "empty";
+        if (secretVisibility) return "secret";
+        Integer importance = importanceLookup.get();
+        if (importance == null) return "ranking";
+        if (importance <= NotificationManager.IMPORTANCE_LOW) return "importance";
+        return null;
     }
 
     private String healthBlock(StatusBarNotification item, Notification notification) {
-        java.util.List<String> mms = mmsPackages();
-        PowerManager power = getSystemService(PowerManager.class);
-        boolean interactive = power != null && power.isInteractive();
         io.github.miam1ku.mibandoplusbridge.data.LocalPrefs policyStore =
                 io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(this, SETTINGS);
+        java.util.List<String> mms = mmsPackages(policyStore);
+        PowerManager power = getSystemService(PowerManager.class);
+        boolean interactive = power != null && power.isInteractive();
         String policy = HealthPolicy.blockReason(policyStore.getBoolean("policyKnown", false),
                 policyStore.getBoolean("policyMain", true), policyStore.getBoolean("policyScreenOnPush", true),
                 splitSet(policyStore.getString("policyOpenList", "")),
@@ -274,9 +291,9 @@ public final class BandNotificationListener extends NotificationListenerService 
                 title, text, notification.getChannelId(), item.getPackageName(), sms);
     }
 
-    private java.util.List<String> mmsPackages() {
-        String stored = io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(this, SETTINGS)
-                .getString("policyMmsOrder", "");
+    private static java.util.List<String> mmsPackages(
+            io.github.miam1ku.mibandoplusbridge.data.LocalPrefs policyStore) {
+        String stored = policyStore.getString("policyMmsOrder", "");
         if (stored == null || stored.isBlank()) return java.util.List.of();
         return java.util.List.of(stored.split("\n"));
     }
@@ -304,19 +321,6 @@ public final class BandNotificationListener extends NotificationListenerService 
         return new NotificationRelay.Event(item.getPackageName(), appName, item.getKey(),
                 title, body, visible != n ? title : null, visible != n ? body : null,
                 item.getPostTime(), n.visibility, locked, false, false, ranking.getImportance());
-    }
-
-    private String skipReason(StatusBarNotification item, Notification notification, RankingMap rankings, Ranking ranking) {
-        if (getPackageName().equals(item.getPackageName())) return "self";
-        if (PhoneAlarmNotice.CLOCK.equals(item.getPackageName())) return "clock";
-        if (!NotifyAdmission.packageAllowed(settings.getStringSet("packages", Set.of()), item.getPackageName())) return "package";
-        String health = healthBlock(item, notification);
-        if (health != null) return health;
-        if (notification == null) return "empty";
-        if (notification.visibility == Notification.VISIBILITY_SECRET) return "secret";
-        if (rankings == null || !rankings.getRanking(item.getKey(), ranking)) return "ranking";
-        if (ranking.getImportance() <= NotificationManager.IMPORTANCE_LOW) return "importance";
-        return "filtered";
     }
 
 
