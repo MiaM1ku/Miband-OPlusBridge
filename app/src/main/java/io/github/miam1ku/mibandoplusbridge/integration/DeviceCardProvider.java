@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.UserManager;
+import android.provider.Settings;
 import java.io.File;
 import java.io.FileNotFoundException;
 import io.github.miam1ku.mibandoplusbridge.HostIdentity;
@@ -170,12 +171,34 @@ public final class DeviceCardProvider extends ContentProvider {
         return data;
     }
 
+    private static volatile boolean sessionYield;
+
     private boolean spaceYielded() {
+        int bootCount = currentBootCount(getContext());
+        if (bootCount < 0) return sessionYield;
         try {
-            return io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(getContext(), "space-card")
-                    .getBoolean("yield", false);
+            var space = io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(getContext(), "space-card");
+            return SpaceYield.shouldYield(
+                    space.getBoolean("yield", false), space.getInt("bootCount", -1), bootCount);
         } catch (RuntimeException ignored) {
             return false;
+        }
+    }
+
+    static final class SpaceYield {
+        private SpaceYield() {}
+
+        static boolean shouldYield(boolean yield, int storedBootCount, int currentBootCount) {
+            return yield && currentBootCount >= 0 && storedBootCount == currentBootCount;
+        }
+    }
+
+    private static int currentBootCount(Context context) {
+        if (context == null) return -1;
+        try {
+            return Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+        } catch (RuntimeException ignored) {
+            return -1;
         }
     }
 
@@ -260,9 +283,22 @@ public final class DeviceCardProvider extends ContentProvider {
             boolean yield = extras != null && extras.getBoolean("yield");
             long identity = Binder.clearCallingIdentity();
             try {
+                int bootCount = currentBootCount(getContext());
+                if (bootCount < 0) {
+                    if (sessionYield == yield) return Bundle.EMPTY;
+                    sessionYield = yield;
+                    getContext().getContentResolver().notifyChange(URI, null);
+                    return Bundle.EMPTY;
+                }
                 var space = io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(getContext(), "space-card");
-                if (space.getBoolean("yield", false) == yield) return Bundle.EMPTY;
-                space.edit().putBoolean("yield", yield).commit();
+                if (SpaceYield.shouldYield(space.getBoolean("yield", false),
+                        space.getInt("bootCount", -1), bootCount) == yield) {
+                    return Bundle.EMPTY;
+                }
+                space.edit()
+                        .putBoolean("yield", yield)
+                        .putInt("bootCount", bootCount)
+                        .commit();
                 getContext().getContentResolver().notifyChange(URI, null);
                 return Bundle.EMPTY;
             } finally {

@@ -73,6 +73,9 @@ final class HealthReplay implements AutoCloseable {
             while (!closed && requested.getAndSet(false)) replay();
         } catch (Exception failure) {
             String code = failure.getMessage();
+            String safeCode = code != null && code.matches("[A-Z][A-Z0-9_]{0,80}") ? " " + code : "";
+            io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(context,
+                    "history replay paused " + failure.getClass().getSimpleName() + safeCode);
             status.accept("HEALTH_OUTBOX_FULL".equals(code) ? "HEALTH_OUTBOX_FULL"
                     : "ACCOUNT_CONFIRMATION_REQUIRED".equals(code) ? "ACCOUNT_CONFIRMATION_REQUIRED"
                     : "HEALTH_REPLAY_PAUSED");

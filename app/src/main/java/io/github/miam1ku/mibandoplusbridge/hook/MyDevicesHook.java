@@ -501,6 +501,15 @@ public final class MyDevicesHook {
         }
     }
 
+    private static final long[] REFRESH_RETRY_DELAYS_MS = {
+            2_000L, 4_000L, 8_000L, 15_000L, 15_000L, 15_000L, 15_000L, 15_000L
+    };
+
+    static long refreshRetryDelayMs(int attempt) {
+        if (attempt < 0 || attempt >= REFRESH_RETRY_DELAYS_MS.length) return -1L;
+        return REFRESH_RETRY_DELAYS_MS[attempt];
+    }
+
     private record Snapshot(String id, long revision) {}
 
     private static final class ObserverSession {
@@ -512,8 +521,10 @@ public final class MyDevicesHook {
         final HandlerThread thread;
         final Handler handler;
         final ContentObserver changes;
+        final Runnable retryRefresh = this::refresh;
         Snapshot last;
         String withdrawn;
+        int retryAttempt;
 
         ObserverSession(Context context, Object observer, Method removed, Method added,
                         Method updated, HandlerThread thread) {
@@ -525,7 +536,11 @@ public final class MyDevicesHook {
             this.thread = thread;
             handler = new Handler(thread.getLooper());
             changes = new ContentObserver(handler) {
-                @Override public void onChange(boolean selfChange) { refresh(); }
+                @Override public void onChange(boolean selfChange) {
+                    handler.removeCallbacks(retryRefresh);
+                    retryAttempt = 0;
+                    refresh();
+                }
             };
         }
 
@@ -533,7 +548,12 @@ public final class MyDevicesHook {
             if (active != this) return;
             try (Cursor cursor = context.getContentResolver().query(DeviceCardProvider.URI,
                     new String[]{"device_id", "device_data"}, null, null, null)) {
-                if (cursor == null) return;
+                if (cursor == null) {
+                    scheduleRetry();
+                    return;
+                }
+                retryAttempt = 0;
+                handler.removeCallbacks(retryRefresh);
                 Snapshot now = null;
                 if (cursor.moveToFirst()) {
                     String id = cursor.getString(0);
@@ -570,7 +590,17 @@ public final class MyDevicesHook {
                 last = now;
             } catch (Exception unavailable) {
                 HookRuntime.log("DEVICE_CARD_OBSERVER_UNAVAILABLE", unavailable);
+                scheduleRetry();
             }
+        }
+
+        private void scheduleRetry() {
+            if (active != this) return;
+            long delayMs = refreshRetryDelayMs(retryAttempt);
+            if (delayMs < 0) return;
+            retryAttempt++;
+            handler.removeCallbacks(retryRefresh);
+            handler.postDelayed(retryRefresh, delayMs);
         }
 
         /** The registered band, even when the card query is empty because Health already has one. */

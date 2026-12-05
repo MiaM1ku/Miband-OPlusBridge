@@ -1263,6 +1263,15 @@ public final class SppDiagnosticClient implements AutoCloseable {
         if ("PARSED".equals(result.parseStatus)) {
             try { summarizeSport(result.measurements); }
             catch (RuntimeException snapshotFailed) { progress.accept("HEALTH_SNAPSHOT_PAUSED"); }
+            for (BandHistoryParser.Measurement measurement : result.measurements) {
+                if ("sport_session".equals(measurement.kind) || "sport_track".equals(measurement.kind)) {
+                    SessionLog.line(context, "history " + measurement.kind
+                            + " dt=" + ((fileId[6] & 0x7f) >>> 2)
+                            + " ft=" + (fileId[6] & 3)
+                            + " v=" + (fileId[5] & 0xff)
+                            + " value=" + measurement.value);
+                }
+            }
             Consumer<java.util.List<BandHistoryParser.Measurement>> sleep = onSleepFile;
             if (sleep != null) {
                 for (BandHistoryParser.Measurement measurement : result.measurements) {
@@ -1274,7 +1283,12 @@ public final class SppDiagnosticClient implements AutoCloseable {
             }
         } else {
             progress.accept("HISTORY_FORMAT_UNSUPPORTED");
-            SessionLog.line(context, "history " + result.parseStatus);
+            int descriptor = fileId[6] & 0xff;
+            SessionLog.line(context, "history " + result.parseStatus
+                    + " kind=" + ((descriptor & 0x80) != 0 ? "sport" : "daily")
+                    + " dt=" + ((descriptor & 0x7f) >>> 2)
+                    + " ft=" + (descriptor & 3)
+                    + " v=" + (fileId[5] & 0xff));
         }
         return fileId;
     }
