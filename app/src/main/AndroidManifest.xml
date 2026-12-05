@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
@@ -69,7 +73,7 @@
             </intent-filter>
         </activity>
         <service android:name=".service.BandLiveService" android:exported="false"
-            android:foregroundServiceType="connectedDevice" android:stopWithTask="false" />
+            android:foregroundServiceType="connectedDevice|location" android:stopWithTask="false" />
         <service android:name=".service.BandTileService" android:exported="true"
             android:icon="@drawable/ic_qs_band" android:label="手环"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">

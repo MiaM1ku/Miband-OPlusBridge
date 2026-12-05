@@ -91,6 +91,9 @@ public final class BandLiveService extends Service {
     /** 8/46 stops the live stream after the first snapshot. */
     private static final int REALTIME_STATS_STOP = 46;
     private WeatherSync weatherSync;
+    private WorkoutGpsBridge workoutGps;
+    private volatile boolean gpsForegroundActive;
+    private final android.location.LocationListener workoutLocationListener = this::onWorkoutLocation;
     private HealthReplay healthReplay;
     private io.github.miam1ku.mibandoplusbridge.assistant.BandVoiceBridge voiceBridge;
     private volatile long sessionEpoch;
@@ -161,6 +164,7 @@ public final class BandLiveService extends Service {
     private final Runnable dndAskFallback = this::dndAskTimedOut;
     private static final String FEATURES = "features";
     private static final String DND_SYNC_OFF_KEY = "dndSyncOff";
+    private static final String WORKOUT_GPS_KEY = "workoutPhoneGps";
     /** A band that does not answer subtype 14 still gets the mirror, just this much later. */
     private static final long DND_ASK_FALLBACK_MS = 1_500;
     /** Last value written to prefs, so a reply from every mirror does not hit the disk. */
@@ -1029,6 +1033,40 @@ public final class BandLiveService extends Service {
             var queue = commands;
             if (queue != null && reply != null) queue.send(reply);
         });
+        workoutGps = new WorkoutGpsBridge(new WorkoutGpsBridge.Host() {
+            @Override public WorkoutGpsBridge.Access checkAccess() {
+                return checkWorkoutGpsAccess();
+            }
+            @Override public boolean startGps() {
+                return startWorkoutGps();
+            }
+            @Override public void stopGps() {
+                stopWorkoutGps();
+            }
+            @Override public java.util.concurrent.CompletionStage<Void> sendCommand(
+                    nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.XiaomiProto.Command command) {
+                var queue = commands;
+                return queue != null ? queue.send(command) : null;
+            }
+            @Override public Runnable scheduleTimeout(long delayMs, Runnable task) {
+                try {
+                    var future = coordinator.schedule(() -> {
+                        if (!stopRequested) task.run();
+                    }, delayMs, TimeUnit.MILLISECONDS);
+                    return () -> future.cancel(false);
+                } catch (java.util.concurrent.RejectedExecutionException stopping) {
+                    return () -> { };
+                }
+            }
+            @Override public void onWorkoutFinished(boolean hasActivityFiles) {
+                if (!stopRequested && historySync != null && commands != null) {
+                    requestHistoryWhenAwake(false);
+                }
+            }
+            @Override public void log(String message) {
+                io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(BandLiveService.this, message);
+            }
+        });
         healthReplay = new HealthReplay(this, this::healthCollectionStatus, () -> {
             try {
                 coordinator.execute(() -> { if (!stopRequested && historySync != null) historySync.resume(); });
@@ -1413,6 +1451,15 @@ public final class BandLiveService extends Service {
                                 if (steps > 0) stopRealtimeStats();
                             });
                         }
+                        if (command.getType() == io.github.miam1ku.mibandoplusbridge.protocol.BandWorkoutCommand.TYPE
+                                && (command.getSubtype() == io.github.miam1ku.mibandoplusbridge.protocol.BandWorkoutCommand.SUBTYPE_OPEN
+                                        || command.getSubtype() == io.github.miam1ku.mibandoplusbridge.protocol.BandWorkoutCommand.SUBTYPE_STATUS)) {
+                            coordinator.execute(() -> {
+                                if (epoch == sessionEpoch && !stopRequested && workoutGps != null) {
+                                    workoutGps.onCommand(command);
+                                }
+                            });
+                        }
                         if (command.getType() == 8 && command.hasStatus() && command.getStatus() != 0) {
                             coordinator.execute(() -> {
                                 if (epoch == sessionEpoch && historySync != null) historySync.onCommand(command);
@@ -1443,6 +1490,7 @@ public final class BandLiveService extends Service {
                     } catch (java.util.concurrent.RejectedExecutionException stopping) { }
                     weatherSync.onDisconnected();
                     if (voiceBridge != null) voiceBridge.onDisconnect();
+                    if (workoutGps != null) workoutGps.onDisconnected();
                     calls.disconnected();
                     onCoalescerDisconnected();
                     io.github.miam1ku.mibandoplusbridge.notify.BandNotificationListener.connectionChanged();
@@ -2646,8 +2694,126 @@ public final class BandLiveService extends Service {
                 + " bytes=" + raw.length + rules + " hex=" + hex;
     }
 
+    public static boolean workoutGpsEnabled(Context context) {
+        return io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, FEATURES)
+                .getBoolean(WORKOUT_GPS_KEY, false);
+    }
+
+    public static boolean setWorkoutGpsEnabled(Context context, boolean enabled) {
+        return io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, FEATURES)
+                .edit().putBoolean(WORKOUT_GPS_KEY, enabled).commit();
+    }
+
+    public static void workoutGpsChanged(Context context) {
+        BandLiveService live = instance;
+        if (live == null || live.stopRequested || live.workoutGps == null) return;
+        try {
+            live.coordinator.execute(() -> {
+                if (!live.stopRequested && live.workoutGps != null) live.workoutGps.onSettingsChanged();
+            });
+        } catch (java.util.concurrent.RejectedExecutionException stopping) { }
+    }
+
+    private void onWorkoutLocation(android.location.Location location) {
+        if (location == null || workoutGps == null) return;
+        float horizontalAccuracy = location.hasAccuracy() ? location.getAccuracy() : Float.NaN;
+        float verticalAccuracy = location.hasVerticalAccuracy() ? location.getVerticalAccuracyMeters() : Float.NaN;
+        var fix = new io.github.miam1ku.mibandoplusbridge.protocol.BandWorkoutCommand.LocationFix(
+                location.getTime(),
+                location.getLatitude(),
+                location.getLongitude(),
+                location.hasAltitude() ? location.getAltitude() : 0.0,
+                location.hasSpeed() ? location.getSpeed() : 0f,
+                location.hasBearing() ? location.getBearing() : 0f,
+                horizontalAccuracy,
+                verticalAccuracy);
+        try {
+            coordinator.execute(() -> {
+                if (!stopRequested && workoutGps != null) workoutGps.onLocation(fix);
+            });
+        } catch (java.util.concurrent.RejectedExecutionException stopping) { }
+    }
+
+    private boolean hasFineLocationPermission() {
+        return checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasBackgroundLocationPermission() {
+        return checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private WorkoutGpsBridge.Access checkWorkoutGpsAccess() {
+        if (!workoutGpsEnabled(this) || !hasFineLocationPermission()) {
+            return WorkoutGpsBridge.Access.UNAVAILABLE;
+        }
+        android.location.LocationManager manager = getSystemService(android.location.LocationManager.class);
+        if (manager == null || !manager.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)) {
+            return WorkoutGpsBridge.Access.UNAVAILABLE;
+        }
+        if (!hasBackgroundLocationPermission()) {
+            return WorkoutGpsBridge.Access.NO_BACKGROUND_PERMISSION;
+        }
+        return WorkoutGpsBridge.Access.READY;
+    }
+
+    private boolean startWorkoutGps() {
+        if (!hasFineLocationPermission()) return false;
+        android.location.LocationManager manager = getSystemService(android.location.LocationManager.class);
+        if (manager == null || !manager.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)) {
+            return false;
+        }
+        if (!upgradeForegroundForGps()) return false;
+        try {
+            manager.requestLocationUpdates(android.location.LocationManager.GPS_PROVIDER,
+                    1_000L, 0f, workoutLocationListener, android.os.Looper.getMainLooper());
+            return true;
+        } catch (SecurityException | IllegalArgumentException | IllegalStateException failure) {
+            downgradeForegroundFromGps();
+            io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(this,
+                    "WORKOUT_GPS_PROVIDER_FAILED " + failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private void stopWorkoutGps() {
+        try {
+            android.location.LocationManager manager = getSystemService(android.location.LocationManager.class);
+            if (manager != null) manager.removeUpdates(workoutLocationListener);
+        } catch (RuntimeException ignored) { }
+        downgradeForegroundFromGps();
+    }
+
+    private boolean upgradeForegroundForGps() {
+        if (!hasFineLocationPermission()) return false;
+        gpsForegroundActive = true;
+        try {
+            show(noticeState.currentTitle("手环已连接"), true);
+            return true;
+        } catch (SecurityException | IllegalStateException failure) {
+            gpsForegroundActive = false;
+            io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(this,
+                    "WORKOUT_GPS_FGS_UPGRADE_FAILED " + failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private void downgradeForegroundFromGps() {
+        if (!gpsForegroundActive) return;
+        gpsForegroundActive = false;
+        try {
+            show(noticeState.currentTitle("手环已连接"), false);
+        } catch (RuntimeException ignored) { }
+    }
+
     private void show(String title) {
-        noticeState.update(title, () -> {
+        show(title, gpsForegroundActive);
+    }
+
+    private void show(String title, boolean includeLocation) {
+        boolean withLocation = includeLocation && hasFineLocationPermission();
+        noticeState.update(title, withLocation, () -> {
             NotificationManager manager = getSystemService(NotificationManager.class);
             NotificationChannel channel = new NotificationChannel(CHANNEL, "手环连接", NotificationManager.IMPORTANCE_LOW);
             channel.setShowBadge(false);
@@ -2665,7 +2831,9 @@ public final class BandLiveService extends Service {
                                 android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT))
                         .build());
             }
-            startForeground(NOTICE, notice.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+            if (withLocation) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
+            startForeground(NOTICE, notice.build(), type);
         });
     }
 
@@ -2753,11 +2921,16 @@ public final class BandLiveService extends Service {
     static final class NoticeState {
         private boolean bondRepairOffered;
         private boolean bondRepairShown;
+        private boolean locationShown;
         private boolean channelCreated;
         private String title = "";
 
         synchronized void setBondRepairOffered(boolean offered) {
             bondRepairOffered = offered;
+        }
+
+        synchronized String currentTitle(String fallback) {
+            return title == null || title.isBlank() ? fallback : title;
         }
 
         synchronized String invalidateTitleForTaskRemoved(String fallback) {
@@ -2768,10 +2941,15 @@ public final class BandLiveService extends Service {
 
         synchronized void update(String nextTitle, Runnable createChannel,
                 java.util.function.Consumer<Boolean> postNotice) {
+            update(nextTitle, locationShown, createChannel, postNotice);
+        }
+
+        synchronized void update(String nextTitle, boolean includeLocation, Runnable createChannel,
+                java.util.function.Consumer<Boolean> postNotice) {
             // One shot: the action rides only on the notice that statusCopy just produced.
             boolean offered = bondRepairOffered;
             bondRepairOffered = false;
-            if (nextTitle.equals(title) && offered == bondRepairShown) return;
+            if (nextTitle.equals(title) && offered == bondRepairShown && includeLocation == locationShown) return;
             if (!channelCreated) {
                 createChannel.run();
                 channelCreated = true;
@@ -2779,6 +2957,7 @@ public final class BandLiveService extends Service {
             postNotice.accept(offered);
             title = nextTitle;
             bondRepairShown = offered;
+            locationShown = includeLocation;
         }
     }
 
@@ -2913,6 +3092,7 @@ public final class BandLiveService extends Service {
         calls.close();
         weatherSync.close();
         if (voiceBridge != null) voiceBridge.onDisconnect();
+        if (workoutGps != null) workoutGps.close();
         healthReplay.close();
         coordinator.execute(() -> {
             if (historySync != null) {
