@@ -33,7 +33,9 @@ public final class TransportObservation {
     }
 
     static JSONObject knownProfile(String model) {
-        if (model == null || !(model.startsWith("miwear.watch.") || model.startsWith("lchz.watch."))) {
+        if (model == null || !(model.startsWith("miwear.watch.")
+                || model.startsWith("lchz.watch.")
+                || model.startsWith("mijia.watch.o62lte"))) {
             return null;
         }
         try {
