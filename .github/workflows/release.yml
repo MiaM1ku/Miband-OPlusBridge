@@ -78,6 +78,21 @@ jobs:
           gh release view "$GITHUB_REF_NAME" --json name --jq .name > release-name.txt
           gh release view "$GITHUB_REF_NAME" --json body --jq .body > release-notes.md
           echo "name=$(cat release-name.txt)" >> "$GITHUB_OUTPUT"
+      - name: Advance Xposed-Modules-Repo main branch
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          XPOSED_REPO_PAT: ${{ secrets.XPOSED_REPO_PAT }}
+        run: |
+          set -euo pipefail
+          rm -rf xposed-repo
+          git clone --depth 1 "https://x-access-token:${XPOSED_REPO_PAT}@github.com/Xposed-Modules-Repo/io.github.miam1ku.mibandoplusbridge.git" xposed-repo
+          cp README.md xposed-repo/README.md
+          git -C xposed-repo config user.name "${GITHUB_ACTOR}"
+          git -C xposed-repo config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+          git -C xposed-repo add README.md
+          git -C xposed-repo commit --allow-empty -m "Release ${GITHUB_REF_NAME}"
+          git -C xposed-repo push origin main
+          rm -rf xposed-repo
       - name: Publish Xposed-Modules-Repo release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
