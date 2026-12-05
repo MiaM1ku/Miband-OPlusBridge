@@ -60,6 +60,8 @@ public final class MainActivity extends AppCompatActivity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private static final int BLUETOOTH_PERMISSION = 1;
     private static final int CALL_PERMISSIONS = 2;
+    private static final int FINE_LOCATION_PERMISSION = 3;
+    private static final int BACKGROUND_LOCATION_PERMISSION = 4;
     enum Change { ADD, RECONNECT, REMOVE, RESTORE }
 
     private BridgeScreen screen;
@@ -106,6 +108,10 @@ public final class MainActivity extends AppCompatActivity {
     private boolean rootGranted;
     private boolean probingRoot;
     private boolean sleepPauseWriting;
+    private boolean workoutGpsWriting;
+    private MaterialSwitch workoutGpsSwitch;
+    private TextView workoutGpsHint;
+    private Button workoutGpsAction;
     private Change pendingPermission;
 
     /** Open the profile window when this restore task succeeded and the user came in from the capture entry. */
@@ -196,6 +202,18 @@ public final class MainActivity extends AppCompatActivity {
         screen.navRow(links, "天气同步", () -> startActivity(new Intent(this, WeatherActivity.class)));
         screen.caption(links, "在控制中心添加「手环」磁贴，下拉或点按即可连接。");
 
+        LinearLayout gpsCard = screen.card();
+        workoutGpsSwitch = screen.switchRow(gpsCard, "手机辅助定位",
+                "户外运动时把手机 GPS 位置发给手环记录轨迹，需要始终允许定位权限。");
+        workoutGpsSwitch.setChecked(BandLiveService.workoutGpsEnabled(this));
+        workoutGpsSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (workoutGpsWriting) return;
+            applyWorkoutGps(button, checked);
+        });
+        workoutGpsHint = screen.caption(gpsCard, "");
+        workoutGpsAction = screen.outlined(gpsCard, "去授权始终定位", this::requestNextWorkoutGpsPermission);
+        refreshWorkoutGpsUi();
+
         LinearLayout sleepCard = screen.card();
         boolean sleepStateUnsupported = BandLiveService.sleepStateUnsupportedForCurrentDevice(this);
         if (sleepStateUnsupported) {
@@ -225,6 +243,93 @@ public final class MainActivity extends AppCompatActivity {
         sleepPauseWriting = true;
         toggle.setChecked(checked);
         sleepPauseWriting = false;
+    }
+
+    private void applyWorkoutGps(android.widget.CompoundButton toggle, boolean enabled) {
+        if (!enabled) {
+            if (BandLiveService.setWorkoutGpsEnabled(this, false)) {
+                setWorkoutGpsChecked(toggle, false);
+                BandLiveService.workoutGpsChanged(this);
+                refreshWorkoutGpsUi();
+                return;
+            }
+            setWorkoutGpsChecked(toggle, true);
+            ownershipStatus.setText("开关状态保存中断，再拨一次即可。");
+            return;
+        }
+        if (!hasFineLocationPermission()) {
+            setWorkoutGpsChecked(toggle, false);
+            requestPermissions(new String[]{
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+            }, FINE_LOCATION_PERMISSION);
+            return;
+        }
+        if (!BandLiveService.setWorkoutGpsEnabled(this, true)) {
+            setWorkoutGpsChecked(toggle, false);
+            ownershipStatus.setText("开关状态保存中断，再拨一次即可。");
+            return;
+        }
+        setWorkoutGpsChecked(toggle, true);
+        BandLiveService.workoutGpsChanged(this);
+        refreshWorkoutGpsUi();
+        if (!hasBackgroundLocationPermission()) {
+            promptBackgroundLocationPermission();
+        }
+    }
+
+    private void setWorkoutGpsChecked(android.widget.CompoundButton toggle, boolean checked) {
+        workoutGpsWriting = true;
+        toggle.setChecked(checked);
+        workoutGpsWriting = false;
+    }
+
+    private void requestNextWorkoutGpsPermission() {
+        if (!hasFineLocationPermission()) {
+            requestPermissions(new String[]{
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+            }, FINE_LOCATION_PERMISSION);
+            return;
+        }
+        if (!hasBackgroundLocationPermission()) {
+            promptBackgroundLocationPermission();
+        }
+    }
+
+    private void promptBackgroundLocationPermission() {
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("需要始终允许定位")
+                .setMessage("锁屏或切到后台进行户外运动时，系统需要「始终允许」定位权限，才能持续把手环需要的 GPS 轨迹发给手环。")
+                .setNegativeButton("稍后", null)
+                .setPositiveButton("去设置", (dialog, which) -> requestPermissions(
+                        new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION},
+                        BACKGROUND_LOCATION_PERMISSION))
+                .show();
+    }
+
+    private void refreshWorkoutGpsUi() {
+        if (workoutGpsSwitch == null || workoutGpsHint == null || workoutGpsAction == null) return;
+        boolean enabled = BandLiveService.workoutGpsEnabled(this);
+        setWorkoutGpsChecked(workoutGpsSwitch, enabled);
+        if (!enabled) {
+            workoutGpsHint.setVisibility(View.GONE);
+            workoutGpsAction.setVisibility(View.GONE);
+            return;
+        }
+        workoutGpsHint.setVisibility(View.VISIBLE);
+        if (!hasFineLocationPermission()) {
+            workoutGpsHint.setText("授予精确定位并设为「始终允许」后，户外运动即可使用手机轨迹。");
+            workoutGpsAction.setText("去授予精确定位");
+            workoutGpsAction.setVisibility(View.VISIBLE);
+        } else if (!hasBackgroundLocationPermission()) {
+            workoutGpsHint.setText("还需把定位权限设为「始终允许」，锁屏运动时才能持续记录。");
+            workoutGpsAction.setText("去授权始终定位");
+            workoutGpsAction.setVisibility(View.VISIBLE);
+        } else {
+            workoutGpsHint.setText("已获始终定位权限，户外运动开启后自动提供轨迹。");
+            workoutGpsAction.setVisibility(View.GONE);
+        }
     }
 
     private void buildHelp() {
@@ -305,6 +410,7 @@ public final class MainActivity extends AppCompatActivity {
     @Override protected void onResume() {
         super.onResume();
         refreshNotices();
+        refreshWorkoutGpsUi();
         promptHostVersions();
         if (!rootGranted) requestRoot();
         else continueInit();
@@ -767,6 +873,29 @@ public final class MainActivity extends AppCompatActivity {
             BandLiveService.refreshNotificationSettings(this);
             return;
         }
+        if (requestCode == FINE_LOCATION_PERMISSION) {
+            if (hasFineLocationPermission()) {
+                if (BandLiveService.setWorkoutGpsEnabled(this, true)) {
+                    BandLiveService.workoutGpsChanged(this);
+                    refreshWorkoutGpsUi();
+                    if (!hasBackgroundLocationPermission()) {
+                        promptBackgroundLocationPermission();
+                    }
+                } else {
+                    ownershipStatus.setText("开关状态保存中断，再拨一次即可。");
+                    refreshWorkoutGpsUi();
+                }
+            } else {
+                refreshWorkoutGpsUi();
+                ownershipStatus.setText("授予精确定位权限后，即可开启手机辅助定位。");
+            }
+            return;
+        }
+        if (requestCode == BACKGROUND_LOCATION_PERMISSION) {
+            BandLiveService.workoutGpsChanged(this);
+            refreshWorkoutGpsUi();
+            return;
+        }
         if (requestCode != BLUETOOTH_PERMISSION) return;
         Change requested = pendingPermission;
         pendingPermission = null;
@@ -804,6 +933,14 @@ public final class MainActivity extends AppCompatActivity {
 
     private boolean hasBluetoothPermission() {
         return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasFineLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasBackgroundLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
     private boolean needsOfficialRestore() {
