@@ -36,8 +36,15 @@ public final class SppV2Codec {
     /** Sensor / device-log raw file channel used by some firmwares during log export. */
     public static final int CHANNEL_FILE_SENSOR = 4;
     public static final int CHANNEL_ACTIVITY = 5;
+    /** Un-ACKed voice / AIVS audio stream channels (outside the sequence counter). */
+    public static final int CHANNEL_VOICE = 7;
+    public static final int CHANNEL_VOICE_ALT = 10;
     public static final int OPCODE_PLAINTEXT = 1;
     public static final int OPCODE_ENCRYPTED = 2;
+
+    public static boolean isVoiceChannel(int channel) {
+        return channel == CHANNEL_VOICE || channel == CHANNEL_VOICE_ALT;
+    }
 
     private SppV2Codec() {}
 
@@ -214,7 +221,7 @@ public final class SppV2Codec {
         public int count() { return receivedCount; }
 
         public Decision offer(int sequence, boolean frx, int channel) {
-            if (channel == 7 || channel == 10) return Decision.DROP;
+            if (isVoiceChannel(channel)) return Decision.DROP;
             int expected = expected();
             if (frx || sequence == expected) {
                 advanceTo(sequence + 1);

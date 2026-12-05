@@ -92,6 +92,7 @@ public final class BandLiveService extends Service {
     private static final int REALTIME_STATS_STOP = 46;
     private WeatherSync weatherSync;
     private HealthReplay healthReplay;
+    private io.github.miam1ku.mibandoplusbridge.assistant.BandVoiceBridge voiceBridge;
     private volatile long sessionEpoch;
     private static final java.util.concurrent.atomic.AtomicLong SESSION_IDS = new java.util.concurrent.atomic.AtomicLong();
     private io.github.miam1ku.mibandoplusbridge.notify.PhoneCallMonitor calls;
@@ -1024,6 +1025,10 @@ public final class BandLiveService extends Service {
         dndSync.seed(bandSyncEnabled(this));
         dndSyncStored = dndSync.on();
         weatherSync = new WeatherSync(this, () -> commands, coordinator);
+        voiceBridge = io.github.miam1ku.mibandoplusbridge.assistant.BandVoiceBridge.forService(this, reply -> {
+            var queue = commands;
+            if (queue != null && reply != null) queue.send(reply);
+        });
         healthReplay = new HealthReplay(this, this::healthCollectionStatus, () -> {
             try {
                 coordinator.execute(() -> { if (!stopRequested && historySync != null) historySync.resume(); });
@@ -1207,6 +1212,16 @@ public final class BandLiveService extends Service {
                         });
                     } catch (java.util.concurrent.RejectedExecutionException stopping) { }
                 });
+                active.setVoiceFrames(frame -> {
+                    if (voiceBridge == null || stopRequested) return;
+                    try {
+                        coordinator.execute(() -> {
+                            if (epoch == sessionEpoch && !stopRequested && voiceBridge != null) {
+                                voiceBridge.onVoiceFrame(frame.channel(), frame.payload());
+                            }
+                        });
+                    } catch (java.util.concurrent.RejectedExecutionException stopping) { }
+                });
                 client = active;
                 try {
                     active.runLive(result -> {
@@ -1329,6 +1344,22 @@ public final class BandLiveService extends Service {
                             io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(BandLiveService.this,
                                     "rx type=" + command.getType() + " subtype=" + command.getSubtype()
                                             + " status=" + command.getStatus());
+                        } else if (!isKnownCommandType(command.getType())) {
+                            io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(BandLiveService.this,
+                                    "rx unknown type=" + command.getType()
+                                            + " subtype=" + (command.hasSubtype() ? command.getSubtype() : -1)
+                                            + " status=" + (command.hasStatus() ? command.getStatus() : -1)
+                                            + " bytes=" + command.getSerializedSize());
+                        }
+                        if (command.getType() == io.github.miam1ku.mibandoplusbridge.protocol.BandAivsCommand.TYPE_AIVS
+                                && voiceBridge != null) {
+                            try {
+                                coordinator.execute(() -> {
+                                    if (epoch == sessionEpoch && !stopRequested && voiceBridge != null) {
+                                        voiceBridge.onBandCommand(command);
+                                    }
+                                });
+                            } catch (java.util.concurrent.RejectedExecutionException stopping) { }
                         }
                         if (command.getType() == 7) {
                             android.util.Log.i("OplusBandBridge", "NOTIFY_IN subtype=" + command.getSubtype()
@@ -1411,6 +1442,7 @@ public final class BandLiveService extends Service {
                         });
                     } catch (java.util.concurrent.RejectedExecutionException stopping) { }
                     weatherSync.onDisconnected();
+                    if (voiceBridge != null) voiceBridge.onDisconnect();
                     calls.disconnected();
                     onCoalescerDisconnected();
                     io.github.miam1ku.mibandoplusbridge.notify.BandNotificationListener.connectionChanged();
@@ -2850,6 +2882,13 @@ public final class BandLiveService extends Service {
             }
             sendIconPart(active, parts, index + 1);
         });
+    }
+
+    private static boolean isKnownCommandType(int type) {
+        return switch (type) {
+            case 1, 2, 4, 7, 8, 10, 12, 14, 17, 18, 20, 21, 22 -> true;
+            default -> false;
+        };
     }
 
     @Override public void onDestroy() {

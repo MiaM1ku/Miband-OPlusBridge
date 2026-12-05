@@ -115,6 +115,27 @@ public final class SppV2CodecTest {
         assertEquals(8, cursor.expected());
     }
 
+    @Test public void voiceChannelConstantsAndDiagnosticRateLimiting() {
+        assertTrue(SppV2Codec.isVoiceChannel(SppV2Codec.CHANNEL_VOICE));
+        assertTrue(SppV2Codec.isVoiceChannel(SppV2Codec.CHANNEL_VOICE_ALT));
+        assertFalse(SppV2Codec.isVoiceChannel(SppV2Codec.CHANNEL_PROTOBUF));
+        assertFalse(SppV2Codec.isVoiceChannel(SppV2Codec.CHANNEL_DATA));
+
+        SppV2Codec.Frame voice = SppV2Codec.dataFrame(9, SppV2Codec.CHANNEL_VOICE,
+                SppV2Codec.OPCODE_PLAINTEXT, new byte[]{0x12, 0x34, 0x56});
+        SppV2Codec.Data parsed = SppV2Codec.parseData(voice);
+        assertEquals(SppV2Codec.CHANNEL_VOICE, parsed.channel());
+        assertEquals(SppV2Codec.OPCODE_PLAINTEXT, parsed.opcode());
+        assertArrayEquals(new byte[]{0x12, 0x34, 0x56}, parsed.payload());
+
+        SppDiagnosticClient.VoiceFrameLog log = new SppDiagnosticClient.VoiceFrameLog();
+        String first = log.formatIfDue(1_000_000_000L, "rx spp2 voice", 7, 1, new byte[]{0x0a, (byte) 0xbc});
+        assertTrue(first != null && first.contains("channel=7") && first.contains("len=2") && first.contains("head=0abc"));
+        assertEquals(null, log.formatIfDue(1_500_000_000L, "rx spp2 voice", 7, 1, new byte[]{0x01}));
+        String after = log.formatIfDue(3_500_000_000L, "rx spp2 voice", 7, 1, new byte[]{0x01});
+        assertTrue(after != null && after.contains("suppressed=1"));
+    }
+
     private static byte[] join(byte[]... packets) {
         int size = 0;
         for (byte[] packet : packets) size += packet.length;

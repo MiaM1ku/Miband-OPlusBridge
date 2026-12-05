@@ -24,6 +24,7 @@ import android.widget.TextView;
 import androidx.appcompat.app.AppCompatActivity;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
+import io.github.miam1ku.mibandoplusbridge.assistant.BandVoiceBridge;
 import io.github.miam1ku.mibandoplusbridge.data.BandCatalog;
 import io.github.miam1ku.mibandoplusbridge.data.BandStateRepository;
 import io.github.miam1ku.mibandoplusbridge.data.BindingStore;
@@ -106,6 +107,7 @@ public final class MainActivity extends AppCompatActivity {
     private boolean rootGranted;
     private boolean probingRoot;
     private boolean sleepPauseWriting;
+    private boolean voiceBridgeWriting;
     private Change pendingPermission;
 
     /** Open the profile window when this restore task succeeded and the user came in from the capture entry. */
@@ -196,6 +198,15 @@ public final class MainActivity extends AppCompatActivity {
         screen.navRow(links, "天气同步", () -> startActivity(new Intent(this, WeatherActivity.class)));
         screen.caption(links, "在控制中心添加「手环」磁贴，下拉或点按即可连接。");
 
+        LinearLayout voiceCard = screen.card();
+        MaterialSwitch voiceBridge = screen.switchRow(voiceCard, "语音助手桥接",
+                "在手环唤醒小爱同学时，唤起手机小布助手或系统语音助手。");
+        voiceBridge.setChecked(BandVoiceBridge.enabled(this));
+        voiceBridge.setOnCheckedChangeListener((button, checked) -> {
+            if (voiceBridgeWriting) return;
+            applyVoiceBridge(button, checked);
+        });
+
         LinearLayout sleepCard = screen.card();
         boolean sleepStateUnsupported = BandLiveService.sleepStateUnsupportedForCurrentDevice(this);
         if (sleepStateUnsupported) {
@@ -225,6 +236,21 @@ public final class MainActivity extends AppCompatActivity {
         sleepPauseWriting = true;
         toggle.setChecked(checked);
         sleepPauseWriting = false;
+    }
+
+    private void applyVoiceBridge(android.widget.CompoundButton toggle, boolean enabled) {
+        if (BandVoiceBridge.setEnabled(this, enabled)) {
+            setVoiceBridgeChecked(toggle, enabled);
+            return;
+        }
+        setVoiceBridgeChecked(toggle, !enabled);
+        ownershipStatus.setText("开关状态保存中断，再拨一次即可。");
+    }
+
+    private void setVoiceBridgeChecked(android.widget.CompoundButton toggle, boolean checked) {
+        voiceBridgeWriting = true;
+        toggle.setChecked(checked);
+        voiceBridgeWriting = false;
     }
 
     private void buildHelp() {

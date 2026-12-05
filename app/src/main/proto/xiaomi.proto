@@ -22,6 +22,8 @@ message Command {
   // 8, 10 get
   optional Health health = 10;
   optional Calendar calendar = 14;
+  // type 14 (field = type + 2 = 16): XiaoAi / AIVS voice assistant
+  optional Aivs aivs = 16;
   optional Music music = 20;
   optional Notification notification = 9;
   optional Weather weather = 12;
@@ -1177,4 +1179,51 @@ message Phonebook {
   optional string requestedPhoneNumber = 2;
   optional ContactInfo contactInfo = 3;
   optional ContactList contactList = 4;
+}
+
+//
+// AIVS (XiaoAi voice assistant, Command.type = 14, field = 16)
+//
+
+message Aivs {
+  optional AivsStatus aivsStatus = 1;
+  optional AivsError aivsError = 2;
+  optional AivsRecognizeResult recognizeResult = 3;
+  optional AivsTemplate template = 4;
+  optional AivsRequest request = 5;
+  optional uint32 status = 6;
+  optional string dialogId = 7;
+}
+
+message AivsStatus {
+  // 0 idle, 1 listening/recording, 2 thinking/recognizing, 3 speaking, 4 ended
+  optional uint32 state = 1;
+  optional string dialogId = 2;
+}
+
+message AivsError {
+  optional uint32 code = 1;
+  optional string message = 2;
+  optional string dialogId = 3;
+}
+
+message AivsRecognizeResult {
+  optional string text = 1;
+  optional bool isFinal = 2;
+  optional string dialogId = 3;
+}
+
+message AivsTemplate {
+  optional string title = 1;
+  optional string text = 2;
+  optional string speakText = 3;
+  optional string dialogId = 4;
+}
+
+message AivsRequest {
+  optional string dialogId = 1;
+  // 0 button/manual wake, 1 voice wake
+  optional uint32 triggerType = 2;
+  // 0 opus, 1 pcm
+  optional uint32 audioCodec = 3;
 }

@@ -75,6 +75,8 @@ public final class SppDiagnosticClient implements AutoCloseable {
     private Consumer<byte[]> onFileStored;
     private Consumer<XiaomiProto.Command> onLiveCommand;
     private Consumer<java.util.List<BandHistoryParser.Measurement>> onSleepFile;
+    private Consumer<VoiceFrame> onVoiceFrame;
+    private final VoiceFrameLog voiceLog = new VoiceFrameLog();
     private volatile LiveCommandQueue liveCommands;
     private final DeviceLogMassGate deviceLogGate;
     private Result verifiedDevice;
@@ -307,6 +309,45 @@ public final class SppDiagnosticClient implements AutoCloseable {
     }
 
     public record Result(int batteryPercent, Integer batteryState, String firmware, String hardware, String sku) {}
+
+    public record VoiceFrame(int channel, int opcode, byte[] payload) {
+        public VoiceFrame { payload = payload == null ? new byte[0] : payload.clone(); }
+        @Override public byte[] payload() { return payload.clone(); }
+    }
+
+    /** Rate-limited diagnostic formatter for voice and unknown SPP V2 channels. */
+    static final class VoiceFrameLog {
+        private static final long INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(2);
+        private static final int MAX_HEAD_BYTES = 8;
+        private long lastLogNanos;
+        private int suppressed;
+
+        synchronized String formatIfDue(long nowNanos, String tag, int channel, int opcode, byte[] payload) {
+            int len = payload == null ? 0 : payload.length;
+            if (lastLogNanos != 0 && nowNanos - lastLogNanos < INTERVAL_NANOS) {
+                suppressed++;
+                return null;
+            }
+            int skipped = suppressed;
+            suppressed = 0;
+            lastLogNanos = nowNanos;
+            return tag + " channel=" + channel + " opcode=" + opcode + " len=" + len
+                    + " head=" + hexPrefix(payload, MAX_HEAD_BYTES)
+                    + (skipped > 0 ? " suppressed=" + skipped : "");
+        }
+
+        static String hexPrefix(byte[] bytes, int maxBytes) {
+            if (bytes == null || bytes.length == 0 || maxBytes <= 0) return "-";
+            int count = Math.min(bytes.length, maxBytes);
+            StringBuilder out = new StringBuilder(count * 2);
+            for (int i = 0; i < count; i++) {
+                int v = bytes[i] & 0xff;
+                out.append(Character.forDigit(v >>> 4, 16));
+                out.append(Character.forDigit(v & 0x0f, 16));
+            }
+            return out.toString();
+        }
+    }
     /** RFCOMM connect budget. A band in range answers in a few seconds. */
     private static final long CONNECT_TIMEOUT_MS = 20_000L;
 
@@ -376,6 +417,10 @@ public final class SppDiagnosticClient implements AutoCloseable {
 
     public void setSleepFiles(Consumer<java.util.List<BandHistoryParser.Measurement>> listener) {
         onSleepFile = listener;
+    }
+
+    public void setVoiceFrames(Consumer<VoiceFrame> listener) {
+        onVoiceFrame = listener;
     }
 
     private Result run(BandWeatherEncoder.Sample weather, boolean inspectCities) throws Exception {
@@ -728,6 +773,8 @@ public final class SppDiagnosticClient implements AutoCloseable {
             return null;
         }
         if (packet.channel() != SppV1Codec.CHANNEL_PROTO_RX && packet.channel() != SppV1Codec.CHANNEL_PROTO_TX) {
+            routeVoiceFrame("rx spp1 voice", packet.channel(), packet.dataType(), payload,
+                    packet.dataType() == SppV1Codec.DATA_ENCRYPTED, true);
             return null;
         }
         if (packet.dataType() == SppV1Codec.DATA_ENCRYPTED) {
@@ -1050,7 +1097,7 @@ public final class SppDiagnosticClient implements AutoCloseable {
         }
         int channel = rawPayload.length == 0 ? -1 : rawPayload[0] & 0x0f;
         int expected = receive.expected();
-        if (!frame.frx() && channel != 7 && channel != 10 && sequence != expected
+        if (!frame.frx() && !SppV2Codec.isVoiceChannel(channel) && sequence != expected
                 && receivedAt[sequence] >= 0 && receive.count() - receivedAt[sequence] <= 32
                 && Arrays.equals(rawPayload, receivedPayloads[sequence])) {
             sendFrame(new SppV2Codec.Frame(SppV2Codec.TYPE_ACK, sequence, new byte[0]));
@@ -1058,8 +1105,7 @@ public final class SppDiagnosticClient implements AutoCloseable {
         }
         SppV2Codec.ReceiveCursor.Decision decision = receive.offer(sequence, frame.frx(), channel);
         if (decision == SppV2Codec.ReceiveCursor.Decision.DROP) {
-            SessionLog.line(context, "rx spp2 seq=" + sequence + " expected=" + expected
-                    + " channel=" + channel + " action=drop");
+            acceptVoiceChannelFrame(frame, channel);
             return null;
         }
         if (decision == SppV2Codec.ReceiveCursor.Decision.NAK) {
@@ -1101,7 +1147,14 @@ public final class SppDiagnosticClient implements AutoCloseable {
             return null;
         }
         if (data.channel() != SppV2Codec.CHANNEL_PROTOBUF) {
-            throw new Failure("UNSUPPORTED_DATA_CHANNEL");
+            if (!liveHold) throw new Failure("UNSUPPORTED_DATA_CHANNEL");
+            routeVoiceFrame("rx spp2 unknown", data.channel(), data.opcode(), data.payload(),
+                    data.opcode() == SppV2Codec.OPCODE_ENCRYPTED, false);
+            if (receivedPayloads[sequence] != null) Arrays.fill(receivedPayloads[sequence], (byte) 0);
+            receivedPayloads[sequence] = rawPayload;
+            receivedAt[sequence] = receive.count() - 1;
+            sendFrame(new SppV2Codec.Frame(SppV2Codec.TYPE_ACK, sequence, new byte[0]));
+            return null;
         }
         int expectedOpcode = authenticated ? SppV2Codec.OPCODE_ENCRYPTED : SppV2Codec.OPCODE_PLAINTEXT;
         if (data.opcode() != expectedOpcode) throw new Failure("ENCRYPTION_STATE_MISMATCH");
@@ -1117,6 +1170,44 @@ public final class SppDiagnosticClient implements AutoCloseable {
         sendFrame(new SppV2Codec.Frame(SppV2Codec.TYPE_ACK, sequence, new byte[0]));
         publishBattery(command);
         return command;
+    }
+
+    private void acceptVoiceChannelFrame(SppV2Codec.Frame frame, int channel) {
+        try {
+            var data = SppV2Codec.parseData(frame);
+            routeVoiceFrame("rx spp2 voice", data.channel(), data.opcode(), data.payload(),
+                    data.opcode() == SppV2Codec.OPCODE_ENCRYPTED, false);
+        } catch (IllegalArgumentException malformed) {
+            String note = voiceLog.formatIfDue(System.nanoTime(), "rx spp2 voice malformed",
+                    channel, -1, frame.payload());
+            if (note != null) SessionLog.line(context, note);
+        }
+    }
+
+    private void routeVoiceFrame(String tag, int channel, int opcode, byte[] payload,
+                                 boolean encrypted, boolean v1) {
+        byte[] plain = payload == null ? new byte[0] : payload;
+        boolean decrypted = false;
+        if (encrypted && authenticated && session != null && plain.length > 0) {
+            try {
+                plain = v1 ? session.decryptV1(plain) : session.decryptV2(plain);
+                decrypted = true;
+            } catch (RuntimeException ignored) {
+                // Keep raw bytes for diagnostics without tearing down the live link.
+            }
+        }
+        try {
+            String note = voiceLog.formatIfDue(System.nanoTime(), tag, channel, opcode, plain);
+            if (note != null) SessionLog.line(context, note);
+            Consumer<VoiceFrame> listener = onVoiceFrame;
+            if (listener != null) {
+                try {
+                    listener.accept(new VoiceFrame(channel, opcode, plain));
+                } catch (RuntimeException ignored) { }
+            }
+        } finally {
+            if (decrypted) Arrays.fill(plain, (byte) 0);
+        }
     }
 
     private void prepareHistory() throws Exception {
