@@ -773,8 +773,8 @@ public final class SppDiagnosticClient implements AutoCloseable {
             return null;
         }
         if (packet.channel() != SppV1Codec.CHANNEL_PROTO_RX && packet.channel() != SppV1Codec.CHANNEL_PROTO_TX) {
-            routeVoiceFrame("rx spp1 voice", packet.channel(), packet.dataType(), payload,
-                    packet.dataType() == SppV1Codec.DATA_ENCRYPTED, true);
+            routeVoiceFrame("rx spp1 unknown", packet.channel(), packet.dataType(), payload,
+                    packet.dataType() == SppV1Codec.DATA_ENCRYPTED, true, false);
             return null;
         }
         if (packet.dataType() == SppV1Codec.DATA_ENCRYPTED) {
@@ -1149,7 +1149,7 @@ public final class SppDiagnosticClient implements AutoCloseable {
         if (data.channel() != SppV2Codec.CHANNEL_PROTOBUF) {
             if (!liveHold) throw new Failure("UNSUPPORTED_DATA_CHANNEL");
             routeVoiceFrame("rx spp2 unknown", data.channel(), data.opcode(), data.payload(),
-                    data.opcode() == SppV2Codec.OPCODE_ENCRYPTED, false);
+                    data.opcode() == SppV2Codec.OPCODE_ENCRYPTED, false, false);
             if (receivedPayloads[sequence] != null) Arrays.fill(receivedPayloads[sequence], (byte) 0);
             receivedPayloads[sequence] = rawPayload;
             receivedAt[sequence] = receive.count() - 1;
@@ -1176,7 +1176,7 @@ public final class SppDiagnosticClient implements AutoCloseable {
         try {
             var data = SppV2Codec.parseData(frame);
             routeVoiceFrame("rx spp2 voice", data.channel(), data.opcode(), data.payload(),
-                    data.opcode() == SppV2Codec.OPCODE_ENCRYPTED, false);
+                    data.opcode() == SppV2Codec.OPCODE_ENCRYPTED, false, SppV2Codec.isVoiceChannel(data.channel()));
         } catch (IllegalArgumentException malformed) {
             String note = voiceLog.formatIfDue(System.nanoTime(), "rx spp2 voice malformed",
                     channel, -1, frame.payload());
@@ -1185,7 +1185,7 @@ public final class SppDiagnosticClient implements AutoCloseable {
     }
 
     private void routeVoiceFrame(String tag, int channel, int opcode, byte[] payload,
-                                 boolean encrypted, boolean v1) {
+                                 boolean encrypted, boolean v1, boolean dispatchListener) {
         byte[] plain = payload == null ? new byte[0] : payload;
         boolean decrypted = false;
         if (encrypted && authenticated && session != null && plain.length > 0) {
@@ -1199,7 +1199,7 @@ public final class SppDiagnosticClient implements AutoCloseable {
         try {
             String note = voiceLog.formatIfDue(System.nanoTime(), tag, channel, opcode, plain);
             if (note != null) SessionLog.line(context, note);
-            Consumer<VoiceFrame> listener = onVoiceFrame;
+            Consumer<VoiceFrame> listener = dispatchListener ? onVoiceFrame : null;
             if (listener != null) {
                 try {
                     listener.accept(new VoiceFrame(channel, opcode, plain));

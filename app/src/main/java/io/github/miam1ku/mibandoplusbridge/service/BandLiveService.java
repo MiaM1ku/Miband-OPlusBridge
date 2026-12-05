@@ -2912,6 +2912,7 @@ public final class BandLiveService extends Service {
         cancelCoalescedNotifications(new IllegalStateException("NOTIFICATION_SESSION_UNAVAILABLE"));
         calls.close();
         weatherSync.close();
+        if (voiceBridge != null) voiceBridge.onDisconnect();
         healthReplay.close();
         coordinator.execute(() -> {
             if (historySync != null) {

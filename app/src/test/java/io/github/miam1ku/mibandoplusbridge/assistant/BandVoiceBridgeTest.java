@@ -129,6 +129,24 @@ public final class BandVoiceBridgeTest {
         assertEquals(1, handler.disconnects);
     }
 
+    @Test public void unavailableWakeReturnsToIdleWithoutSendingReplies() {
+        RecordingHandler handler = new RecordingHandler();
+        handler.nextResult = VoiceAssistantHandler.Result.UNAVAILABLE;
+        List<XiaomiProto.Command> sent = new ArrayList<>();
+        AtomicLong clock = new AtomicLong(60_000L);
+        BandVoiceBridge bridge = new BandVoiceBridge(() -> true, handler, sent::add, line -> {},
+                clock::get, 1_500L, 8_000L);
+
+        XiaomiProto.Command wake = XiaomiProto.Command.newBuilder()
+                .setType(BandAivsCommand.TYPE_AIVS)
+                .setSubtype(BandAivsCommand.SUBTYPE_WAKE)
+                .setAivs(XiaomiProto.Aivs.newBuilder().setDialogId("d-unavail"))
+                .build();
+        assertEquals(VoiceAssistantHandler.Result.UNAVAILABLE, bridge.onBandCommand(wake));
+        assertEquals(BandVoiceBridge.State.IDLE, bridge.state());
+        assertTrue(sent.isEmpty());
+    }
+
     @Test public void phoneAssistantHandlerFollowsFallbackOrder() {
         List<String> tried = new ArrayList<>();
         AtomicBoolean breeno = new AtomicBoolean(false);

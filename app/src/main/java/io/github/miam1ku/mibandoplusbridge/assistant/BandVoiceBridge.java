@@ -165,6 +165,10 @@ public final class BandVoiceBridge {
                 + (fromVoiceChannel ? "channel" : "proto:" + subtype));
         if (result == VoiceAssistantHandler.Result.LAUNCHED) {
             sendCleanReply(activeDialogId);
+        } else {
+            state = State.IDLE;
+            activeDialogId = "";
+            voiceFrameCount = 0;
         }
         return result;
     }
