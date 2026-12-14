@@ -133,7 +133,7 @@ public final class EntryPoint extends XposedModule {
         }
         if (HEALTH_PACKAGE.equals(load.packageName)) {
             probe("OHEALTH_PACKAGE_LOADED process=" + process);
-            OHealthLoginDebug.install(load.loader);
+            if (isMainHealthProcess(process)) OHealthLoginDebug.install(load.loader);
             if (load.context != null) {
                 installHealth(load.context, load.loader);
                 return;
@@ -297,6 +297,7 @@ public final class EntryPoint extends XposedModule {
                         + incompatible.getClass().getSimpleName());
                 fail++;
             }
+            installLocalReadCloudSkip(loader);
             try {
                 OHealthStepAggregateHook.install(context, loader);
                 ok++;
@@ -434,6 +435,60 @@ public final class EntryPoint extends XposedModule {
                         if (Boolean.TRUE.equals(param.args[4])) param.setResult(param.args[1]);
                     }
                 });
+    }
+
+    static boolean shouldSkipLocalReadCloudSync(String weightUserTagId) {
+        return OHealthHealthImportHook.LOCAL_READ_TAG.equals(weightUserTagId);
+    }
+
+    static java.lang.reflect.Method findSyncDownloadMethod(Class<?> storeBase, Class<?> readOptionClass) {
+        if (storeBase == null || readOptionClass == null) return null;
+        for (java.lang.reflect.Method method : storeBase.getDeclaredMethods()) {
+            if (!java.lang.reflect.Modifier.isStatic(method.getModifiers())) continue;
+            if (method.getReturnType() != void.class || method.getParameterCount() != 1) continue;
+            if (method.getParameterTypes()[0] == readOptionClass) return method;
+        }
+        return null;
+    }
+
+    /**
+     * {@code SportDataStore.syncDownload} ({@code store.j.i} on 6.11.7) fires a cloud range-pull job
+     * on every {@code readSportHealthData} call. Skip that cloud pull for our own local dedup/verify reads.
+     */
+    private static void installLocalReadCloudSkip(ClassLoader loader) {
+        try {
+            Class<?> optionClass = Class.forName("com.heytap.databaseengine.option.DataReadOption", false, loader);
+            java.lang.reflect.Method getTag = optionClass.getMethod("getWeightUserTagId");
+            for (String storeName : new String[] {
+                    "com.heytap.databaseengineservice.store.j",
+                    "com.heytap.databaseengineservice.store.SportDataStore"}) {
+                Class<?> storeClass;
+                try {
+                    storeClass = Class.forName(storeName, false, loader);
+                } catch (ClassNotFoundException missing) {
+                    continue;
+                }
+                java.lang.reflect.Method syncDownload = findSyncDownloadMethod(storeClass, optionClass);
+                if (syncDownload == null) continue;
+                io.github.miam1ku.mibandoplusbridge.hook.xposed.XposedBridge.hookMethod(syncDownload,
+                        new XC_MethodHook() {
+                            @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                if (param.args.length == 0 || !optionClass.isInstance(param.args[0])) return;
+                                Object tag = getTag.invoke(param.args[0]);
+                                if (tag instanceof String text && shouldSkipLocalReadCloudSync(text)) {
+                                    param.setResult(null);
+                                }
+                            }
+                        });
+                HookRuntime.log("OHEALTH_LOCAL_READ_CLOUD_SKIP_HOOKED "
+                        + storeName + "." + syncDownload.getName());
+                return;
+            }
+            HookRuntime.log("OHEALTH_LOCAL_READ_CLOUD_SKIP_UNAVAILABLE");
+        } catch (Throwable unavailable) {
+            HookRuntime.log("OHEALTH_LOCAL_READ_CLOUD_SKIP_UNAVAILABLE "
+                    + unavailable.getClass().getSimpleName());
+        }
     }
 
 

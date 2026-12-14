@@ -43,7 +43,10 @@ import org.json.JSONObject;
 public final class OHealthHealthImportHook {
     private static final String HOST = "com.heytap.health";
     private static final String[] COLUMNS = {"recordId", "revision", "record"};
-    private static final long FAILURE_COOLDOWN_MS = 60_000;
+    static final long FAILURE_COOLDOWN_MS = 60_000L;
+    static final long MAX_FAILURE_COOLDOWN_MS = 15 * 60_000L;
+    static final int MAX_TRANSIENT_FAST_RETRIES = 5;
+    static final String LOCAL_READ_TAG = "oplusband-local-read";
     private static OHealthHealthImportHook installed;
     private final Context context;
     private final HostContract host;
@@ -58,6 +61,7 @@ public final class OHealthHealthImportHook {
     private final AtomicBoolean tokenRefreshTried = new AtomicBoolean();
     private final AtomicBoolean tokenFallbackLogged = new AtomicBoolean();
     private long retryAfter;
+    private int consecutiveFailures;
     private boolean stressZerosCleared;
     private String lastFailure;
     private final Runnable work = this::runScheduled;
@@ -172,7 +176,13 @@ public final class OHealthHealthImportHook {
         XposedBridge.hookMethod(host.apiGetter, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 Object api = param.hasThrowable() ? null : param.getResult();
-                if (observedApi.getAndSet(api) != api && api != null) request();
+                if (observedApi.getAndSet(api) != api && api != null) {
+                    worker.post(() -> {
+                        consecutiveFailures = 0;
+                        retryAfter = 0L;
+                    });
+                    request();
+                }
             }
         });
         XposedHelpers.findAndHookMethod(Application.class, "onCreate", new XC_MethodHook() {
@@ -592,12 +602,14 @@ public final class OHealthHealthImportHook {
                 return;
             }
             OHealthDeviceHook.rememberBand(host.loader);
+            ensureHeytapContext();
             if (sleep != null) {
                 try {
                     sleep.write(context);
                 } catch (SecurityException paused) {
                     throw paused;
                 } catch (Exception | LinkageError sleepFail) {
+                    if (systemicHostFailure(sleepFail)) throw sleepFail;
                     retrySoon |= transientImport(sleepFail);
                     logImportFailure(sleepFail);
                 }
@@ -608,6 +620,7 @@ public final class OHealthHealthImportHook {
                 } catch (SecurityException paused) {
                     throw paused;
                 } catch (Exception | LinkageError stressFail) {
+                    if (systemicHostFailure(stressFail)) throw stressFail;
                     retrySoon = true;
                     logImportFailure(stressFail);
                 }
@@ -616,11 +629,17 @@ public final class OHealthHealthImportHook {
             if (steps != null) steps.write(context);
             publishCard();
             if (sports != null) sports.write(context);
-            lastFailure = null;
-            if (retrySoon) retryScheduled = scheduleRetry(2_000);
+            if (retrySoon) {
+                consecutiveFailures++;
+                retryScheduled = scheduleRetry(failureBackoffMs(true, consecutiveFailures));
+            } else {
+                consecutiveFailures = 0;
+                lastFailure = null;
+            }
             OHealthHomeMetricHook.requestReload();
         } catch (Exception | LinkageError failure) {
-            retryScheduled = scheduleRetry(transientImport(failure) ? 2_000 : FAILURE_COOLDOWN_MS);
+            consecutiveFailures++;
+            retryScheduled = scheduleRetry(failureBackoffMs(transientImport(failure), consecutiveFailures));
             logImportFailure(failure);
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
         } finally {
@@ -700,13 +719,49 @@ public final class OHealthHealthImportHook {
         return true;
     }
 
-    private static boolean transientImport(Throwable failure) {
+    static boolean transientImport(Throwable failure) {
         String reason = unwrap(failure).getMessage();
         return "SLEEP_DEVICE_NOT_READY".equals(reason)
                 || "IMPORT_NOT_READY".equals(reason)
                 || "SLEEP_IMPORT_NOT_READY".equals(reason)
+                || "STEP_IMPORT_NOT_READY".equals(reason)
                 || "IMPORT_READ_FAILED_100015".equals(reason)
-                || "IMPORT_READ_FAILED_100003".equals(reason);
+                || "IMPORT_READ_FAILED_100003".equals(reason)
+                || "IMPORT_INSERT_FAILED_100015".equals(reason)
+                || "IMPORT_INSERT_FAILED_100003".equals(reason)
+                || "HEALTH_DELETE_FAILED_100015".equals(reason)
+                || "HEALTH_DELETE_FAILED_100003".equals(reason);
+    }
+
+    /** True when the database engine or binder transport failed across the whole host, not just one day's payload. */
+    static boolean systemicHostFailure(Throwable failure) {
+        if (failure == null) return false;
+        String reason = unwrap(failure).getMessage();
+        if (reason == null) return false;
+        return "SLEEP_DEVICE_NOT_READY".equals(reason)
+                || "IMPORT_NOT_READY".equals(reason)
+                || "SLEEP_IMPORT_NOT_READY".equals(reason)
+                || "STEP_IMPORT_NOT_READY".equals(reason)
+                || "IMPORT_BEAN_TYPE".equals(reason)
+                || "IMPORT_EXCHANGE_FAILED".equals(reason)
+                || "IMPORT_READ_UNCONFIRMED".equals(reason)
+                || "IMPORT_READ_BEAN_TYPE".equals(reason)
+                || "IMPORT_READ_PAYLOAD".equals(reason)
+                || reason.startsWith("IMPORT_READ_FAILED_")
+                || "IMPORT_INSERT_UNCONFIRMED".equals(reason)
+                || reason.startsWith("IMPORT_INSERT_FAILED_")
+                || "HEALTH_DELETE_UNCONFIRMED".equals(reason)
+                || reason.startsWith("HEALTH_DELETE_FAILED_");
+    }
+
+    static long failureBackoffMs(boolean transientFailure, int consecutiveFailures) {
+        int attempt = Math.max(1, consecutiveFailures);
+        if (transientFailure) {
+            if (attempt <= MAX_TRANSIENT_FAST_RETRIES) return 2_000L;
+            attempt -= MAX_TRANSIENT_FAST_RETRIES;
+        }
+        int shift = Math.min(4, attempt - 1);
+        return Math.min(MAX_FAILURE_COOLDOWN_MS, FAILURE_COOLDOWN_MS << shift);
     }
 
     private static Throwable unwrap(Throwable failure) {
@@ -723,14 +778,24 @@ public final class OHealthHealthImportHook {
         String category = failure instanceof SecurityException ? "ACCOUNT_PAUSED" : "RETAINED";
         String detail = category + " " + cause.getClass().getSimpleName();
         if (reason != null && reason.matches("[A-Z][A-Z0-9_]{1,90}")) detail += " " + reason;
-        if (!detail.equals(lastFailure)) HookRuntime.log("OHEALTH_IMPORT_" + detail);
+        if (!detail.equals(lastFailure)) {
+            String line = "OHEALTH_IMPORT_" + detail;
+            HookRuntime.log(line);
+            OHealthDeviceHook.traceLine(context, line);
+        }
         lastFailure = detail;
     }
 
     private void ensureHeytapContext() {
         try {
-            Class<?> type = Class.forName("com.heytap.databaseengine.apiv2._HeytapHealth", false, host.loader);
-            fillContext(type, null);
+            for (String holderName : new String[] {
+                    "com.heytap.databaseengine.apiv2._HeytapHealth",
+                    "com.heytap.databaseengine.apiv2.c"}) {
+                try {
+                    fillContext(Class.forName(holderName, false, host.loader), null);
+                    break;
+                } catch (ClassNotFoundException ignored) { }
+            }
             Object api = host.api();
             if (api == null) return;
             java.lang.reflect.Field holderField = api.getClass().getDeclaredField("mApiHolder");
@@ -989,6 +1054,8 @@ public final class OHealthHealthImportHook {
     /** Bind whatever real account OHealth already returned, including after a switch or a pause. */
     private void adoptAccount(String account) {
         try {
+            consecutiveFailures = 0;
+            retryAfter = 0L;
             Bundle data = new Bundle();
             data.putString("account", account);
             context.getContentResolver().call(HealthQueueProvider.URI, "adoptAccount", null, data);
@@ -1112,16 +1179,17 @@ public final class OHealthHealthImportHook {
     /** Resolve the entire supported host surface before subscribing or writing anything. */
     static final class HostContract {
         final Object companion;
-        final Method accountGetter, apiGetter, read, insert, subscribe, observerResult, observerDispose;
+        final Method accountGetter, apiGetter, read, insert, subscribe;
         final Method readAccount, readStart, readEnd, readDevice, readTable, readType;
+        final Method readIsParse, readWeightUserTag;
         final Method insertTable, insertDatas, errorCode, payload, dispose;
-        final Constructor<?> readConstructor, insertConstructor, observerConstructor;
+        final Constructor<?> readConstructor, insertConstructor;
         final Class<?> observerClass, beanClass, apiClass, readClass, deleteClass;
         final ClassLoader loader;
         /**
          * 6.11.7 renamed the internal account/data helper classes. The public data-engine API
          * ({@code SportHealthDataAPI.getInstance()}, the option and model classes) kept its names,
-         * so the contract goes on without {@code DataRepositoryHelper} and {@code SyncObserver}.
+         * so the contract goes on without {@code DataRepositoryHelper}.
          */
         final boolean portable;
         final EnumMap<OHealthHealthModels.Kind, OHealthHealthModels> models =
@@ -1141,6 +1209,8 @@ public final class OHealthHealthImportHook {
             readDevice = readClass.getMethod("setDeviceUniqueId", String.class);
             readTable = readClass.getMethod("setDataTable", int.class);
             readType = readClass.getMethod("setReadHealthDataType", int.class);
+            readIsParse = optionalMethod(readClass, "setIsParse", int.class);
+            readWeightUserTag = optionalMethod(readClass, "setWeightUserTagId", String.class);
             insertTable = insertClass.getMethod("setDataTable", int.class);
             insertDatas = insertClass.getMethod("setDatas", List.class);
             read = apiClass.getMethod("readSportHealthData", readClass);
@@ -1160,8 +1230,6 @@ public final class OHealthHealthImportHook {
 
             Object owner = null;
             Method account = null, api = null;
-            Constructor<?> observerNew = null;
-            Method result = null, release = null;
             boolean legacy = false;
             try {
                 Class<?> helper = Class.forName("com.heytap.device.data.storage.DataRepositoryHelper", false, loader);
@@ -1170,12 +1238,9 @@ public final class OHealthHealthImportHook {
                 account = companionClass.getMethod("getSsoId");
                 if (account.getReturnType() != String.class) throw new NoSuchMethodException("IMPORT_ACCOUNT_CONTRACT");
                 api = companionClass.getMethod("getDbApi");
-                Class<?> syncClass = Class.forName("com.heytap.device.data.storage.SyncObserver", false, loader);
-                if (!observerClass.isAssignableFrom(syncClass)) throw new NoSuchMethodException("IMPORT_OBSERVER_CONTRACT");
-                observerNew = syncClass.getConstructor();
-                result = syncClass.getMethod("result");
-                release = syncClass.getMethod("dispose");
-                if (result.getReturnType() != boolean.class) throw new NoSuchMethodException("IMPORT_RESULT_CONTRACT");
+                if (!apiClass.isAssignableFrom(api.getReturnType())) {
+                    throw new NoSuchMethodException("IMPORT_API_CONTRACT");
+                }
                 legacy = true;
             } catch (ReflectiveOperationException | LinkageError renamed) {
                 // Keep the names that survived, and confirm the replacement before any write.
@@ -1184,9 +1249,6 @@ public final class OHealthHealthImportHook {
                 if (!apiClass.isAssignableFrom(api.getReturnType())) {
                     throw new NoSuchMethodException("IMPORT_API_CONTRACT");
                 }
-                observerNew = null;
-                result = null;
-                release = null;
                 account = null;
                 owner = null;
                 HookRuntime.log("OHEALTH_IMPORT_PORTABLE_CONTRACT");
@@ -1194,12 +1256,17 @@ public final class OHealthHealthImportHook {
             companion = owner;
             accountGetter = account;
             apiGetter = api;
-            observerConstructor = observerNew;
-            observerResult = result;
-            observerDispose = release;
             portable = !legacy;
             for (OHealthHealthModels.Kind kind : OHealthHealthModels.Kind.values()) {
                 models.put(kind, new OHealthHealthModels(kind, loader));
+            }
+        }
+
+        private static Method optionalMethod(Class<?> owner, String name, Class<?>... params) {
+            try {
+                return owner.getMethod(name, params);
+            } catch (NoSuchMethodException unavailable) {
+                return null;
             }
         }
 
@@ -1231,30 +1298,25 @@ public final class OHealthHealthImportHook {
         }
 
         /**
-         * One insert, delete or cloud-sync confirmation. The legacy class blocks inside
-         * {@code result()}; the proxy observer waits on its own latch.
+         * One insert, delete or cloud-sync confirmation. Reads {@code CommonBackBean.getErrorCode()}
+         * directly so both 6.9.x and 6.11.7 validate the real result and surface the host error code.
          */
         final class Exchange {
             private final Object target;
-            private final CountDownLatch done;
-            private final AtomicReference<Object> subscription;
-            private final AtomicBoolean failed;
+            private final CountDownLatch done = new CountDownLatch(1);
+            private final AtomicReference<Object> bean = new AtomicReference<>();
+            private final AtomicReference<Object> subscription = new AtomicReference<>();
+            private final AtomicBoolean failed = new AtomicBoolean();
+            private final AtomicBoolean closed = new AtomicBoolean();
 
-            Exchange() throws ReflectiveOperationException {
-                if (!portable) {
-                    target = observerConstructor.newInstance();
-                    done = null;
-                    subscription = null;
-                    failed = null;
-                    return;
-                }
-                done = new CountDownLatch(1);
-                subscription = new AtomicReference<>();
-                failed = new AtomicBoolean();
+            Exchange() {
                 target = Proxy.newProxyInstance(loader, new Class<?>[]{observerClass}, (proxy, method, args) -> {
                     switch (method.getName()) {
-                        case "onSubscribe" -> subscription.set(args[0]);
-                        case "onNext" -> done.countDown();
+                        case "onSubscribe" -> {
+                            subscription.set(args[0]);
+                            if (closed.get()) dispose.invoke(args[0]);
+                        }
+                        case "onNext" -> { bean.compareAndSet(null, args[0]); done.countDown(); }
                         case "onError" -> { failed.set(true); done.countDown(); }
                         case "onComplete" -> done.countDown();
                         case "equals" -> { return proxy == args[0]; }
@@ -1268,28 +1330,23 @@ public final class OHealthHealthImportHook {
 
             Object target() { return target; }
 
-            boolean await() {
-                if (!portable) {
-                    try {
-                        return Boolean.TRUE.equals(observerResult.invoke(target));
-                    } catch (ReflectiveOperationException failure) {
-                        throw new IllegalStateException("IMPORT_EXCHANGE_FAILED", failure);
-                    }
-                }
+            int awaitCode(String unconfirmedReason) throws ReflectiveOperationException {
                 try {
-                    return done.await(60, TimeUnit.SECONDS) && !failed.get();
+                    if (!done.await(60, TimeUnit.SECONDS) || failed.get() || bean.get() == null) {
+                        throw new IllegalStateException(unconfirmedReason);
+                    }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    return false;
+                    throw new IllegalStateException(unconfirmedReason, interrupted);
                 }
+                Object value = bean.get();
+                if (!beanClass.isInstance(value)) throw new IllegalStateException("IMPORT_BEAN_TYPE");
+                return (Integer) errorCode.invoke(value);
             }
 
             void dispose() {
+                closed.set(true);
                 try {
-                    if (!portable) {
-                        if (observerDispose != null) observerDispose.invoke(target);
-                        return;
-                    }
                     Object handle = subscription.get();
                     if (handle != null) dispose.invoke(handle);
                 } catch (ReflectiveOperationException | RuntimeException ignored) { }
@@ -1308,11 +1365,11 @@ public final class OHealthHealthImportHook {
             Exchange exchange = new Exchange();
             try {
                 subscribe.invoke(insert.invoke(api, option), exchange.target());
-                if (!exchange.await()) {
-                    throw new IllegalStateException("IMPORT_INSERT_UNCONFIRMED");
+                int code = exchange.awaitCode("IMPORT_INSERT_UNCONFIRMED");
+                if (code != 0) {
+                    throw new IllegalStateException("IMPORT_INSERT_FAILED_" + code);
                 }
             } finally {
-                // SyncObserver normally auto-disposes onNext; also release a timed-out subscription.
                 exchange.dispose();
             }
         }
@@ -1341,26 +1398,15 @@ public final class OHealthHealthImportHook {
             // end is exclusive. An inclusive host filter would take the next real sample.
             type.getMethod("setEndTime", long.class).invoke(option, end - 1);
             Exchange exchange = new Exchange();
-            boolean reportedSuccess = false;
+            int code;
             try {
                 subscribe.invoke(api.getClass().getMethod("deleteSportHealthData", type).invoke(api, option),
                         exchange.target());
-                reportedSuccess = exchange.await();
+                code = exchange.awaitCode("HEALTH_DELETE_UNCONFIRMED");
             } finally {
                 exchange.dispose();
             }
-            // Table 1001 store.delete returns the deleted row count on this callback, and
-            // SyncObserver treats every non-zero value as failure. Wait above, then confirm
-            // the window is empty. Sleep 1010, step stat 1002 and stress 1017 inherit
-            // SportDataStore.delete, which returns 0 and removes nothing. An empty-window
-            // check there fails a no-op and stops the night or the stress cleanup.
-            if (table == OHealthStepWriter.TABLE_DETAIL) {
-                if (minuteRowsRemain(api, account, device, start, end)) {
-                    throw new IllegalStateException("HEALTH_DELETE_UNCONFIRMED");
-                }
-                return;
-            }
-            if (!reportedSuccess) throw new IllegalStateException("HEALTH_DELETE_UNCONFIRMED");
+            if (code != 0) throw new IllegalStateException("HEALTH_DELETE_FAILED_" + code);
         }
 
         /**
@@ -1381,22 +1427,15 @@ public final class OHealthHealthImportHook {
             type.getMethod("setStartTime", long.class).invoke(option, start);
             type.getMethod("setEndTime", long.class).invoke(option, end);
             Exchange exchange = new Exchange();
-            boolean reportedSuccess = false;
+            int code;
             try {
                 subscribe.invoke(api.getClass().getMethod("deleteSportHealthData", type).invoke(api, option),
                         exchange.target());
-                reportedSuccess = exchange.await();
+                code = exchange.awaitCode("HEALTH_DELETE_UNCONFIRMED");
             } finally {
                 exchange.dispose();
             }
-            if (!reportedSuccess) throw new IllegalStateException("HEALTH_DELETE_UNCONFIRMED");
-        }
-
-        /** Detail deletes use the same inclusive host end as the read, so an empty read confirms one. */
-        private boolean minuteRowsRemain(Object api, String account, String device, long start, long end)
-                throws Exception {
-            return !readRows(api, account, OHealthStepWriter.TABLE_DETAIL, device,
-                    Math.max(0, start), end - 1, 0, false, 1).isEmpty();
+            if (code != 0) throw new IllegalStateException("HEALTH_DELETE_FAILED_" + code);
         }
 
         /** Same post-insert cloud request as databaseengineservice. A cloud failure leaves the local row. */
@@ -1412,6 +1451,7 @@ public final class OHealthHealthImportHook {
                 Exchange exchange = new Exchange();
                 try {
                     subscribe.invoke(api.getClass().getMethod("synCloud", type).invoke(api, option), exchange.target());
+                    exchange.awaitCode("CLOUD_SYNC_UNCONFIRMED");
                 } finally {
                     exchange.dispose();
                 }
@@ -1450,6 +1490,16 @@ public final class OHealthHealthImportHook {
             };
         }
 
+        /**
+         * Avoid synchronous {@code SportDataStore.syncDownload} blocking on {@code HealthDbRead}
+         * ({@code DataReadOption.ASYNC_DOWNLOAD_DATA == 2}) and tag bridge verification reads so
+         * {@code :SportDaemonService} skips redundant cloud-pull jobs completely.
+         */
+        private void markLocalRead(Object option) throws ReflectiveOperationException {
+            if (readIsParse != null) readIsParse.invoke(option, 2);
+            if (readWeightUserTag != null) readWeightUserTag.invoke(option, LOCAL_READ_TAG);
+        }
+
         List<?> readRows(Object api, String account, int table, String device, long start, long end,
                 int groupUnit, boolean parse) throws Exception {
             return readRows(api, account, table, device, start, end, groupUnit, parse, 0);
@@ -1470,11 +1520,7 @@ public final class OHealthHealthImportHook {
                 readClass.getMethod("setSortOrder", int.class).invoke(option, 1);
             }
             if (limit > 0) readClass.getMethod("setCount", int.class).invoke(option, limit);
-            if (parse) {
-                try {
-                    readClass.getMethod("setIsParse", int.class).invoke(option, 2);
-                } catch (NoSuchMethodException ignored) { }
-            }
+            markLocalRead(option);
             Object bean = awaitRead(read.invoke(api, option));
             if (!beanClass.isInstance(bean)) throw new IllegalStateException("IMPORT_READ_BEAN_TYPE");
             int code = (Integer) errorCode.invoke(bean);
@@ -1498,6 +1544,7 @@ public final class OHealthHealthImportHook {
             Class<?> readClass = readConstructor.getDeclaringClass();
             readClass.getMethod("setReadSportMode", int.class).invoke(option, sportMode);
             readClass.getMethod("setSortOrder", int.class).invoke(option, 1);
+            markLocalRead(option);
             Object bean = awaitRead(read.invoke(api, option));
             if (!beanClass.isInstance(bean)) throw new IllegalStateException("IMPORT_READ_BEAN_TYPE");
             int code = (Integer) errorCode.invoke(bean);
@@ -1525,6 +1572,7 @@ public final class OHealthHealthImportHook {
             readTable.invoke(option, model.kind.table);
             readDevice.invoke(option, OHealthDeviceHook.healthId(records.get(0).deviceId));
             readType.invoke(option, -1);
+            markLocalRead(option);
             Object bean = awaitRead(read.invoke(api, option));
             if (!beanClass.isInstance(bean)) throw new IllegalStateException("IMPORT_READ_BEAN_TYPE");
             int code = (Integer) errorCode.invoke(bean);

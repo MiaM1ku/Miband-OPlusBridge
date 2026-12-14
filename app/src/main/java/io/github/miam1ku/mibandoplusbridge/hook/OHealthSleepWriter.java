@@ -15,9 +15,12 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import org.json.JSONObject;
 
 /** Writes band sleep into OHealth tables 1010 and 1011. Another device's day is left alone. */
@@ -191,6 +194,13 @@ final class OHealthSleepWriter {
                     String line = "OHEALTH_SLEEP_DAY_FAILED date=" + day.date() + " reason=" + reason;
                     HookRuntime.log(line);
                     OHealthDeviceHook.traceLine(context, line);
+                    if (OHealthHealthImportHook.systemicHostFailure(heldDay)) {
+                        HookRuntime.log("OHEALTH_SLEEP_IMPORT days=" + days.size()
+                                + " inserted=" + inserted + " skipped=" + skipped
+                                + " cached=" + cached + " held=" + held + " failed=" + failed
+                                + " aborted=true");
+                        throw heldDay;
+                    }
                 }
             } catch (Exception | LinkageError failedDay) {
                 failed++;
@@ -199,6 +209,13 @@ final class OHealthSleepWriter {
                         + (failedDay.getMessage() == null ? "" : " " + failedDay.getMessage());
                 HookRuntime.log(line);
                 OHealthDeviceHook.traceLine(context, line);
+                if (OHealthHealthImportHook.systemicHostFailure(failedDay)) {
+                    HookRuntime.log("OHEALTH_SLEEP_IMPORT days=" + days.size()
+                            + " inserted=" + inserted + " skipped=" + skipped
+                            + " cached=" + cached + " held=" + held + " failed=" + failed
+                            + " aborted=true");
+                    throw failedDay;
+                }
             }
         }
         HookRuntime.log("OHEALTH_SLEEP_IMPORT days=" + days.size()
@@ -341,34 +358,11 @@ final class OHealthSleepWriter {
                 night.dayEndMs(), 0, true);
         List<OHealthSleepPlan.Segment> segments = minuteRows(night.segments());
         if (segmentsMatch(existing, device, segments, night)) return false;
-        // Delete only this session. A nap later the same day stays in the table.
-        host.deleteRows(api, TABLE_SLEEP, account, device, night.fallAsleepMs(), night.wakeMs());
-        if (breathClass != null) {
-            try {
-                host.deleteRows(api, TABLE_BREATH_RATE, account, device, night.fallAsleepMs(), night.wakeMs());
-            } catch (Exception ignored) {
-            }
-        }
-        insertSegments(api, account, device, segments);
+        reconcileSessionSegments(api, account, device, night, existing, segments);
         existing = host.readRows(api, account, TABLE_SLEEP, device, night.dayStartMs(),
                 night.dayEndMs(), 0, true);
         if (!segmentsMatch(existing, device, segments, night)) {
-            boolean[] kept = new boolean[segments.size()];
-            for (Object row : existing) {
-                if (!overlapsSession(row, device, night)) continue;
-                int match = unusedSegment(row, device, segments, kept);
-                if (match >= 0) {
-                    kept[match] = true;
-                    continue;
-                }
-                long rowStart = (Long) sleepGetStart.invoke(row);
-                host.deleteRows(api, TABLE_SLEEP, account, device, rowStart, rowStart + 1);
-            }
-            List<OHealthSleepPlan.Segment> missing = new ArrayList<>();
-            for (int i = 0; i < segments.size(); i++) {
-                if (!kept[i]) missing.add(segments.get(i));
-            }
-            insertSegments(api, account, device, missing);
+            reconcileSessionSegments(api, account, device, night, existing, segments);
             existing = host.readRows(api, account, TABLE_SLEEP, device, night.dayStartMs(),
                     night.dayEndMs(), 0, true);
             if (!segmentsMatch(existing, device, segments, night)) {
@@ -377,6 +371,83 @@ final class OHealthSleepWriter {
             }
         }
         return true;
+    }
+
+    /**
+     * Inserts new minute timestamps before deleting stale ones so a host insert failure never wipes
+     * an already-stored night, and skips {@code deleteRows} completely when no stale rows overlap.
+     */
+    private void reconcileSessionSegments(Object api, String account, String device,
+            OHealthSleepPlan.Night night, List<?> existing,
+            List<OHealthSleepPlan.Segment> segments) throws Exception {
+        boolean[] kept = new boolean[segments.size()];
+        List<Long> staleStarts = new ArrayList<>();
+        Set<Long> staleStartSet = new HashSet<>();
+        for (Object row : existing) {
+            if (!overlapsSession(row, device, night)) continue;
+            int match = unusedSegment(row, device, segments, kept);
+            if (match >= 0) {
+                kept[match] = true;
+                continue;
+            }
+            long rowStart = (Long) sleepGetStart.invoke(row);
+            if (staleStartSet.add(rowStart)) staleStarts.add(rowStart);
+        }
+        // Delete matches start_time, so any kept row sharing a stale timestamp will also be removed
+        // and must be re-inserted with the replacement batch.
+        List<Long> keptStarts = new ArrayList<>();
+        List<OHealthSleepPlan.Segment> freshMissing = new ArrayList<>();
+        List<OHealthSleepPlan.Segment> replaceMissing = new ArrayList<>();
+        for (int i = 0; i < segments.size(); i++) {
+            OHealthSleepPlan.Segment segment = segments.get(i);
+            if (staleStartSet.contains(segment.startMs())) {
+                kept[i] = false;
+                replaceMissing.add(segment);
+            } else if (kept[i]) {
+                keptStarts.add(segment.startMs());
+            } else {
+                freshMissing.add(segment);
+            }
+        }
+        if (!freshMissing.isEmpty()) {
+            insertSegments(api, account, device, freshMissing);
+        }
+        for (long[] window : coalesceDeleteWindows(staleStarts, keptStarts)) {
+            host.deleteRows(api, TABLE_SLEEP, account, device, window[0], window[1]);
+        }
+        if (!replaceMissing.isEmpty()) {
+            insertSegments(api, account, device, replaceMissing);
+        }
+    }
+
+    /** Groups stale start timestamps into {@code [start, lastStart + 1)} windows that never cross a kept row. */
+    static List<long[]> coalesceDeleteWindows(List<Long> staleStarts, List<Long> keptStarts) {
+        if (staleStarts.isEmpty()) return List.of();
+        List<Long> sortedStale = new ArrayList<>(new HashSet<>(staleStarts));
+        Collections.sort(sortedStale);
+        List<Long> sortedKept = new ArrayList<>(keptStarts);
+        Collections.sort(sortedKept);
+        List<long[]> windows = new ArrayList<>();
+        long runStart = sortedStale.get(0);
+        long runLast = runStart;
+        for (int i = 1; i < sortedStale.size(); i++) {
+            long next = sortedStale.get(i);
+            if (next - runLast <= 60_000L && !hasTimestampInRange(sortedKept, runLast, next)) {
+                runLast = next;
+            } else {
+                windows.add(new long[] {runStart, runLast + 1L});
+                runStart = next;
+                runLast = next;
+            }
+        }
+        windows.add(new long[] {runStart, runLast + 1L});
+        return windows;
+    }
+
+    private static boolean hasTimestampInRange(List<Long> sortedTimestamps, long lowInclusive, long highInclusive) {
+        int idx = Collections.binarySearch(sortedTimestamps, lowInclusive);
+        int pos = idx >= 0 ? idx : -idx - 1;
+        return pos < sortedTimestamps.size() && sortedTimestamps.get(pos) <= highInclusive;
     }
 
     private List<HealthRecord> history(Context context, String account, String device) throws Exception {

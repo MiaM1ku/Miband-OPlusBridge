@@ -3,7 +3,9 @@ package io.github.miam1ku.mibandoplusbridge.hook;
 
 import java.util.List;
 import org.junit.Test;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public final class OHealthSleepWriterTest {
     @Test public void oneStageBarBecomesOneRowPerMinute() {
@@ -53,5 +55,25 @@ public final class OHealthSleepWriterTest {
                 List.of(new OHealthSleepPlan.Segment(5_000L, 5_000L, OHealthSleepPlan.DEEP))).size());
         assertEquals(0, OHealthSleepWriter.minuteRows(
                 List.of(new OHealthSleepPlan.Segment(5_000L, 4_000L, OHealthSleepPlan.DEEP))).size());
+    }
+
+    @Test public void coalesceDeleteWindowsMergesContiguousMinutesAndSplitsAroundKeptRows() {
+        assertTrue(OHealthSleepWriter.coalesceDeleteWindows(List.of(), List.of(60_000L)).isEmpty());
+
+        // Three contiguous stale minutes with no kept rows inside merge into one [start, last + 1) window.
+        List<long[]> merged = OHealthSleepWriter.coalesceDeleteWindows(
+                List.of(180_000L, 60_000L, 120_000L, 120_000L),
+                List.of(0L, 240_000L));
+        assertEquals(1, merged.size());
+        assertArrayEquals(new long[] {60_000L, 180_001L}, merged.get(0));
+
+        // A kept row at 120_000L or a >60s gap splits the delete windows so kept rows are never touched.
+        List<long[]> split = OHealthSleepWriter.coalesceDeleteWindows(
+                List.of(60_000L, 90_000L, 150_000L, 300_000L),
+                List.of(120_000L));
+        assertEquals(3, split.size());
+        assertArrayEquals(new long[] {60_000L, 90_001L}, split.get(0));
+        assertArrayEquals(new long[] {150_000L, 150_001L}, split.get(1));
+        assertArrayEquals(new long[] {300_000L, 300_001L}, split.get(2));
     }
 }

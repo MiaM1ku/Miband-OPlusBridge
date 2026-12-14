@@ -108,6 +108,7 @@ final class OHealthStepWriter {
             } catch (Exception failure) {
                 skipped++;
                 XposedBridge.log("OplusBandBridge OHEALTH_STEP_STAT_FAIL date=" + day.date + " " + failure);
+                if (OHealthHealthImportHook.systemicHostFailure(failure)) throw failure;
             }
         }
         int chart = 0;
@@ -116,6 +117,7 @@ final class OHealthStepWriter {
                 chart += writeChart(api, account, device, category, day, records, written);
             } catch (Exception failure) {
                 XposedBridge.log("OplusBandBridge OHEALTH_STEP_CHART_FAIL date=" + day.date + " " + failure);
+                if (OHealthHealthImportHook.systemicHostFailure(failure)) throw failure;
             }
         }
         // Rows left under the queued id stay. A table 1001 delete cannot be scoped to one device:

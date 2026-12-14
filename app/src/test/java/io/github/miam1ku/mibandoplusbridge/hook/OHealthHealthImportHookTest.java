@@ -186,4 +186,52 @@ public final class OHealthHealthImportHookTest {
         assertFalse(trigger.finishRun(true)); // Retry is already delayed on worker
         assertFalse(trigger.request());       // Stays scheduled until retry runs
     }
+
+    @Test public void systemicHostFailureClassifiesEngineErrorsButNotDayMismatches() {
+        assertTrue(OHealthHealthImportHook.systemicHostFailure(
+                new IllegalStateException("IMPORT_INSERT_UNCONFIRMED")));
+        assertTrue(OHealthHealthImportHook.systemicHostFailure(
+                new IllegalStateException("IMPORT_INSERT_FAILED_101001")));
+        assertTrue(OHealthHealthImportHook.systemicHostFailure(
+                new IllegalStateException("IMPORT_READ_FAILED_100015")));
+        assertTrue(OHealthHealthImportHook.systemicHostFailure(
+                new IllegalStateException("HEALTH_DELETE_FAILED_100005")));
+        assertTrue(OHealthHealthImportHook.systemicHostFailure(
+                new java.lang.reflect.InvocationTargetException(
+                        new IllegalStateException("IMPORT_INSERT_FAILED_100001"))));
+
+        assertFalse(OHealthHealthImportHook.systemicHostFailure(
+                new IllegalStateException("SLEEP_SEGMENT_UNCONFIRMED rows=10 want=12")));
+        assertFalse(OHealthHealthImportHook.systemicHostFailure(
+                new IllegalStateException("SLEEP_STAT_UNCONFIRMED_0")));
+        assertFalse(OHealthHealthImportHook.systemicHostFailure(
+                new IllegalStateException("STEP_STAT_UNCONFIRMED")));
+        assertFalse(OHealthHealthImportHook.systemicHostFailure(null));
+    }
+
+    @Test public void failureBackoffEscalatesRepeatedFailuresAndCapsTransientSpins() {
+        // Non-transient failures back off exponentially from 60s up to 15m.
+        assertEquals(60_000L, OHealthHealthImportHook.failureBackoffMs(false, 1));
+        assertEquals(120_000L, OHealthHealthImportHook.failureBackoffMs(false, 2));
+        assertEquals(240_000L, OHealthHealthImportHook.failureBackoffMs(false, 3));
+        assertEquals(480_000L, OHealthHealthImportHook.failureBackoffMs(false, 4));
+        assertEquals(900_000L, OHealthHealthImportHook.failureBackoffMs(false, 5));
+        assertEquals(900_000L, OHealthHealthImportHook.failureBackoffMs(false, 20));
+
+        // Transient bind failures retry at 2s during startup, then escalate if stuck (e.g. low storage 100015).
+        for (int attempt = 1; attempt <= OHealthHealthImportHook.MAX_TRANSIENT_FAST_RETRIES; attempt++) {
+            assertEquals(2_000L, OHealthHealthImportHook.failureBackoffMs(true, attempt));
+        }
+        assertEquals(60_000L, OHealthHealthImportHook.failureBackoffMs(
+                true, OHealthHealthImportHook.MAX_TRANSIENT_FAST_RETRIES + 1));
+        assertEquals(120_000L, OHealthHealthImportHook.failureBackoffMs(
+                true, OHealthHealthImportHook.MAX_TRANSIENT_FAST_RETRIES + 2));
+        assertEquals(900_000L, OHealthHealthImportHook.failureBackoffMs(
+                true, OHealthHealthImportHook.MAX_TRANSIENT_FAST_RETRIES + 8));
+
+        assertTrue(OHealthHealthImportHook.transientImport(
+                new IllegalStateException("IMPORT_INSERT_FAILED_100015")));
+        assertFalse(OHealthHealthImportHook.transientImport(
+                new IllegalStateException("IMPORT_INSERT_FAILED_101001")));
+    }
 }

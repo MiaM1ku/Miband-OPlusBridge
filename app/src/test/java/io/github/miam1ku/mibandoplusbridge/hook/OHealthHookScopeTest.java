@@ -102,4 +102,28 @@ public final class OHealthHookScopeTest {
         assertFalse(cached.fresh(30_000L, MyDevicesHook.PICTURE_CACHE_TTL_MS));
         MyDevicesHook.invalidatePictureCache();
     }
+
+    public static final class FakeReadOption {}
+
+    public static final class FakeStore6117 {
+        public static long g(int unit, long start, long end) { return end; }
+        public static void i(FakeReadOption option) {}
+        public void instanceHelper(FakeReadOption option) {}
+    }
+
+    public static final class FakeStore69 {
+        public static void syncDownload(FakeReadOption option) {}
+    }
+
+    @Test public void sportDaemonSkipsCloudDownloadOnlyForTaggedLocalBridgeReads() {
+        assertTrue(EntryPoint.shouldSkipLocalReadCloudSync(OHealthHealthImportHook.LOCAL_READ_TAG));
+        assertFalse(EntryPoint.shouldSkipLocalReadCloudSync(null));
+        assertFalse(EntryPoint.shouldSkipLocalReadCloudSync(""));
+        assertFalse(EntryPoint.shouldSkipLocalReadCloudSync("family-tag-1"));
+
+        assertEquals("i",
+                EntryPoint.findSyncDownloadMethod(FakeStore6117.class, FakeReadOption.class).getName());
+        assertEquals("syncDownload",
+                EntryPoint.findSyncDownloadMethod(FakeStore69.class, FakeReadOption.class).getName());
+    }
 }
