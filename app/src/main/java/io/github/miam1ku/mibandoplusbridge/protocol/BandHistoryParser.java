@@ -648,6 +648,16 @@ public final class BandHistoryParser {
 
     private Measurement sportMeasurement(byte[] bytes, String timezone) {
         try {
+            if ((bytes[6] & 3) == 0) {
+                SportDetailsParser.Details details = SportDetailsParser.parse(bytes);
+                String kind = "sport_details";
+                return new Measurement(recordId(kind, details.startMs) + ":continuous", deviceId, kind,
+                        details.startMs, details.endMs, details.points, null, timezone,
+                        "continuous", false,
+                        sourceFingerprint(kind, details.startMs, details.endMs, 1, timezone, "continuous",
+                                false, null, null, null, null, null, null, null, null, details.payload),
+                        null, null, null, null, null, null, null, details.payload);
+            }
             if ((bytes[6] & 3) == 2) {
                 SportGpsParser.Track track = SportGpsParser.parse(bytes);
                 String kind = "sport_track";
@@ -785,6 +795,7 @@ public final class BandHistoryParser {
             case "sleep_breath" -> SLEEP_BREATH;
             case "sport_session" -> SPORT_SESSION;
             case "sport_track" -> "sport_track".getBytes(StandardCharsets.US_ASCII);
+            case "sport_details" -> "sport_details".getBytes(StandardCharsets.US_ASCII);
             default -> throw new IllegalArgumentException("UNSUPPORTED_HEALTH_KIND");
         };
     }

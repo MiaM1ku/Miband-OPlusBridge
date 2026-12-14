@@ -63,8 +63,10 @@ final class OHealthSportWriter {
         String device = OHealthDeviceHook.healthId(queued);
         SharedPreferences written = context.getSharedPreferences("oplusband-sport-import", Context.MODE_PRIVATE);
         List<HealthRecord> tracks = history(context, account, queued, "sport_track");
+        List<HealthRecord> details = history(context, account, queued, "sport_details");
         for (HealthRecord record : history(context, account, queued, "sport_session")) {
             HealthRecord track = match(record, tracks);
+            HealthRecord detail = match(record, details);
             String key = device + ":" + record.recordId;
             long occupied;
             try {
@@ -79,8 +81,13 @@ final class OHealthSportWriter {
                 saved = "";
             }
             int trackLength = track == null ? 0 : track.track.length();
-            long slot = nextSlot(record.endMs, saved, occupied, record.revision, trackLength);
-            String mark = record.revision + ":" + trackLength + ":" + slot + ":u7";
+            int detailLength = detail == null ? 0 : detail.track.length();
+            long slot = detailLength > 0
+                    ? nextSlot(record.endMs, saved, occupied, record.revision, trackLength, detailLength)
+                    : nextSlot(record.endMs, saved, occupied, record.revision, trackLength);
+            String mark = detailLength > 0
+                    ? record.revision + ":" + trackLength + ":" + detailLength + ":" + slot + ":u8"
+                    : record.revision + ":" + trackLength + ":" + slot + ":u7";
             if (mark.equals(saved)) continue;
             if (!written.edit().putLong(key + ":end", slot).commit()) {
                 throw new IllegalStateException("SPORT_IMPORT_MEMORY_FAILED");
@@ -88,7 +95,7 @@ final class OHealthSportWriter {
             try {
                 if (store(api, account, queued, device,
                         OHealthStepWriter.deviceCategory(band.getString("modelId", "")),
-                        record, track, slot, !saved.isEmpty())) {
+                        record, track, detail, slot, !saved.isEmpty())) {
                     if (!written.edit().putString(key, mark).commit()) {
                         throw new IllegalStateException("SPORT_IMPORT_MEMORY_FAILED");
                     }
@@ -115,10 +122,20 @@ final class OHealthSportWriter {
      * its track. A hidden row still occupies that key, so a replacement ends one millisecond later.
      */
     static long nextSlot(long sessionEnd, String saved, long occupied, int revision, int trackLength) {
-        String prefix = revision + ":" + trackLength + ":";
-        if (saved != null && saved.startsWith(prefix) && saved.endsWith(":u7")) {
+        return nextSlotWithPrefix(sessionEnd, saved, occupied, revision + ":" + trackLength + ":", ":u7");
+    }
+
+    static long nextSlot(long sessionEnd, String saved, long occupied, int revision,
+            int trackLength, int detailLength) {
+        return nextSlotWithPrefix(sessionEnd, saved, occupied,
+                revision + ":" + trackLength + ":" + detailLength + ":", ":u8");
+    }
+
+    private static long nextSlotWithPrefix(long sessionEnd, String saved, long occupied,
+            String prefix, String suffix) {
+        if (saved != null && saved.startsWith(prefix) && saved.endsWith(suffix)) {
             try {
-                long marked = Long.parseLong(saved.substring(prefix.length(), saved.length() - 3));
+                long marked = Long.parseLong(saved.substring(prefix.length(), saved.length() - suffix.length()));
                 if (marked >= sessionEnd && marked - sessionEnd < 20) return marked;
             } catch (NumberFormatException | IndexOutOfBoundsException ignored) { }
         }
@@ -128,7 +145,7 @@ final class OHealthSportWriter {
     }
 
     private boolean store(Object api, String account, String queued, String device, String category,
-            HealthRecord record, HealthRecord track, long slot, boolean replacing) throws Exception {
+            HealthRecord record, HealthRecord track, HealthRecord detail, long slot, boolean replacing) throws Exception {
         int mode = record.value.intValue();
         Object row = created.newInstance();
         setAccount.invoke(row, account);
@@ -141,12 +158,24 @@ final class OHealthSportWriter {
         setSync.invoke(row, 0);
         setClient.invoke(row, record.recordId);
         if (record.timezone != null) setZone.invoke(row, record.timezone);
-        String pace = track == null ? null : SportGpsParser.paceSeries(track.track);
+        JSONObject detailData = detail == null ? null : new JSONObject(detail.track);
+        String gpsPace = track == null ? null : SportGpsParser.paceSeries(track.track);
+        String detailPace = detailData == null ? null : detailData.optString("pace", "");
+        String pace = gpsPace != null ? gpsPace : (detailPace.isEmpty() ? null : detailPace);
         setMeta.invoke(row, metadata(record, mode, track != null, pace));
+        JSONObject data = new JSONObject();
+        if (detailData != null) {
+            for (String field : new String[] {"heartRate", "frequency", "stride", "pace"}) {
+                String series = detailData.optString(field, "");
+                if (!series.isEmpty()) data.put(field, series);
+            }
+        }
         if (track != null) {
+            data.put("gps", track.track);
+            if (gpsPace != null) data.put("pace", gpsPace);
+        }
+        if (data.length() > 0) {
             setVersion.invoke(row, 2);
-            JSONObject data = new JSONObject().put("gps", track.track);
-            if (pace != null) data.put("pace", pace);
             setData.invoke(row, data.toString());
         }
         if (replacing) {
@@ -163,11 +192,15 @@ final class OHealthSportWriter {
             if (((Number) getEnd.invoke(saved)).longValue() != slot) continue;
             if (((Number) getMode.invoke(saved)).intValue() != mode) continue;
             if (track != null) {
-                Object data = getData.invoke(saved);
-                if (!(data instanceof String text) || !text.contains("gps")) return false;
+                Object stored = getData.invoke(saved);
+                if (!(stored instanceof String text) || !text.contains("gps")) return false;
+            } else if (detail != null) {
+                Object stored = getData.invoke(saved);
+                if (!(stored instanceof String text) || text.isEmpty()) return false;
             }
             int samples = pace == null ? 0 : Math.max(0, (pace.split(",").length - 3) / 2);
             HookRuntime.log("OHEALTH_SPORT mode=" + mode + " pace=" + samples
+                    + " details=" + (detail != null)
                     + " best=" + (record.bestPace == null ? 0 : record.bestPace));
             return true;
         }

@@ -1264,7 +1264,9 @@ public final class SppDiagnosticClient implements AutoCloseable {
             try { summarizeSport(result.measurements); }
             catch (RuntimeException snapshotFailed) { progress.accept("HEALTH_SNAPSHOT_PAUSED"); }
             for (BandHistoryParser.Measurement measurement : result.measurements) {
-                if ("sport_session".equals(measurement.kind) || "sport_track".equals(measurement.kind)) {
+                if ("sport_session".equals(measurement.kind)
+                        || "sport_track".equals(measurement.kind)
+                        || "sport_details".equals(measurement.kind)) {
                     SessionLog.line(context, "history " + measurement.kind
                             + " dt=" + ((fileId[6] & 0x7f) >>> 2)
                             + " ft=" + (fileId[6] & 3)

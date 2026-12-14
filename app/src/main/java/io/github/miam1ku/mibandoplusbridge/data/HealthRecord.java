@@ -84,7 +84,8 @@ public final class HealthRecord {
         boolean stress = "stress".equals(kind);
         boolean sport = "sport_session".equals(kind);
         boolean trackFile = "sport_track".equals(kind);
-        if (!(sleepStage || sleepInterval || sleepBreath || steps || heartRate || oxygen || stress || sport || trackFile)) {
+        boolean detailsFile = "sport_details".equals(kind);
+        if (!(sleepStage || sleepInterval || sleepBreath || steps || heartRate || oxygen || stress || sport || trackFile || detailsFile)) {
             throw new IllegalArgumentException("UNSUPPORTED_HEALTH_KIND");
         }
         // Resting and walking heart rate are one daily value each. Health only derives them from
@@ -96,6 +97,7 @@ public final class HealthRecord {
                 || steps && !"continuous".equals(measurementMode)
                 || sport && !"continuous".equals(measurementMode)
                 || trackFile && !"continuous".equals(measurementMode)
+                || detailsFile && !"continuous".equals(measurementMode)
                 || sleepInterval && !"sleep".equals(measurementMode)
                 || sleepStage && "manual".equals(measurementMode)
                 || sleepBreath && !"sleep".equals(measurementMode)
@@ -104,8 +106,9 @@ public final class HealthRecord {
                 || (reps != null || heart != null || duration != null || bestPace != null) && !sport
                 || duration != null && (duration < 1 || duration > 48 * 3600)
                 || bestPace != null && (bestPace < 30 || bestPace > 7200)
-                || track != null && !trackFile
+                || track != null && !trackFile && !detailsFile
                 || trackFile && (track == null || !track.startsWith("5,") || track.length() > 200_000)
+                || detailsFile && (track == null || !track.startsWith("{") || track.length() > 200_000)
                 || calories != null && (calories < 0 || calories > 100_000)
                 || distance != null && (distance < 0 || distance > 1_000_000)
                 || reps != null && reps > 1_000_000
@@ -127,6 +130,7 @@ public final class HealthRecord {
                     || heartRate && (measured < 1 || measured > 250)
                     || sport && (measured > Integer.MAX_VALUE || !SPORT_MODES.contains(value.intValue()))
                     || trackFile && (measured < 2 || measured > 1500)
+                    || detailsFile && (measured < 2 || measured > 1500)
                     || oxygen && (measured < 1 || measured > 100)
                     || stress && measured > 100 || steps && measured > 0xffff_ffffL
                     || sleepInterval && measured > endMs - startMs

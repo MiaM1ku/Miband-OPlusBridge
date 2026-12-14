@@ -1151,6 +1151,49 @@ public final class BandHistoryParserTest {
         return file(version, sportDescriptor(activity, 1), body.toByteArray());
     }
 
+    @Test public void outdoorRunWalkDetailsV8BecomeHealthDetailSeries() throws Exception {
+        // Bitmap FF CF F8 BF FB BB BF: groups 0..12 present except 5? Wait:
+        // nibble 0=F (1B), 1=F (1B), 2=C (1B), 3=F (1B), 4=F (1B), 5=8 (4B), 6=B (1B),
+        // 7=F (1B), 8=F (2B), 9=B (2B), 10=B (2B), 11=B (2B), 12=B (2B), 13=F (unused).
+        // Total per record: 1+1+1+1+1+4+1+1+2+2+2+2+2 = 21 bytes.
+        byte[] bitmap = new byte[] {
+                (byte) 0xFF, (byte) 0xCF, (byte) 0xF8, (byte) 0xBF,
+                (byte) 0xFB, (byte) 0xBB, (byte) 0xBF
+        };
+        java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+        body.write(0);
+        body.write(bitmap, 0, bitmap.length);
+        byte[] segHeader = new byte[27];
+        put32(segHeader, 4, 2); // 2 records
+        put32(segHeader, 8, START_SECONDS + 10);
+        body.write(segHeader, 0, segHeader.length);
+        for (int i = 0; i < 2; i++) {
+            byte[] rec = new byte[21];
+            rec[0] = 0x12; // cal=1, steps=2
+            rec[1] = (byte) (135 + i); // hr
+            rec[2] = 0; // km flag
+            rec[3] = 25; // distance dm
+            rec[4] = (byte) (75 + i); // stride cm (> 35)
+            // 5..8: 4B group 5
+            // 9: 1B group 6
+            rec[10] = (byte) (160 + i); // cadence
+            put16(rec, 11, 420 + i); // pace s/km
+            body.write(rec, 0, rec.length);
+        }
+        var parsed = parser().parseFile(file(8, sportDescriptor(22, 0), body.toByteArray()));
+        assertEquals("PARSED", parsed.parseStatus);
+        assertEquals(1, parsed.measurements.size());
+        var details = parsed.measurements.get(0);
+        assertEquals("sport_details", details.kind);
+        assertEquals(2, details.value.intValue());
+        org.json.JSONObject json = new org.json.JSONObject(details.track);
+        assertTrue(json.getString("heartRate").startsWith("2,time,heartRate,"));
+        assertTrue(json.getString("heartRate").contains("," + (START_SECONDS + 10) + ",135,"));
+        assertTrue(json.getString("frequency").contains(",160,"));
+        assertTrue(json.getString("pace").contains(",420,"));
+        assertTrue(json.getString("stride").contains(",75,"));
+    }
+
     private static int sportDescriptor(int activity, int detail) {
         return 0x80 | (activity << 2) | detail;
     }
