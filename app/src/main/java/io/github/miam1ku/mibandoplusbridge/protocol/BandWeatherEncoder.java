@@ -286,7 +286,7 @@ public final class BandWeatherEncoder {
                 .setTemperature(XiaomiProto.WeatherUnitValue.newBuilder()
                         .setUnit(symbol).setValue(celsius(sample.temperature(), sample.unit())));
         if (sample.humidityPercent() != null) current.setHumidity(measurement(sample.humidityPercent(), "%"));
-        if (sample.aqi() != null) current.setAqi(measurement(sample.aqi(), ""));
+        current.setAqi(airQuality(sample));
         if (sample.windPower() != null && sample.windDegree() != null) {
             current.setWind(measurement(sample.windPower(), String.format(java.util.Locale.ROOT, "%.1f",
                     sample.windDegree().doubleValue())));
@@ -325,7 +325,7 @@ public final class BandWeatherEncoder {
                             .setFrom(celsius(day.maxTemp(), sample.unit()))
                             .setTo(celsius(day.minTemp(), sample.unit())))
                     .setTemperatureSymbol(symbol);
-            if (sample.aqi() != null) entry.setAqi(measurement(sample.aqi(), ""));
+            entry.setAqi(airQuality(sample));
             int dayCondition = WeatherConditionMap.fromOHealth(day.dayCode());
             int nightCondition = WeatherConditionMap.fromOHealth(day.nightCode());
             if (dayCondition >= 0 && nightCondition >= 0) {
@@ -368,7 +368,7 @@ public final class BandWeatherEncoder {
                         .setFrom(0).setTo(celsius(temperature, sample.unit())));
         int condition = WeatherConditionMap.fromOHealth(conditionCode);
         if (condition >= 0) entry.setConditionRange(XiaomiProto.WeatherRange.newBuilder().setFrom(0).setTo(condition));
-        if (sample.aqi() != null) entry.setAqi(measurement(sample.aqi(), ""));
+        entry.setAqi(airQuality(sample));
         if (sample.windPower() != null && sample.windDegree() != null) {
             entry.setWind(measurement(sample.windPower(), String.format(java.util.Locale.ROOT, "%.1f",
                     sample.windDegree().doubleValue())));
@@ -376,6 +376,15 @@ public final class BandWeatherEncoder {
         return entry.build();
     }
 
+
+    /**
+     * Every current, daily and hourly frame carries aqi. Band 10 firmware drops a frame without it
+     * ("Decoding failed: missing required field"), so a city whose OHealth weather comes without
+     * air quality gets no weather at all. Such a city sends 0, as Gadgetbridge does.
+     */
+    private static XiaomiProto.WeatherUnitValue airQuality(Sample sample) {
+        return measurement(sample.aqi() == null ? 0 : sample.aqi(), "");
+    }
 
     private static XiaomiProto.WeatherUnitValue measurement(int value, String unit) {
         return XiaomiProto.WeatherUnitValue.newBuilder().setUnit(unit).setValue(value).build();

@@ -28,7 +28,6 @@ public final class BandWeatherEncoderTest {
         assertEquals(1, current.getWeatherCondition());
         assertEquals(21, current.getTemperature().getValue());
         assertEquals("℃", current.getTemperature().getUnit());
-        assertFalse(current.hasAqi());
         assertFalse(current.hasWind());
         assertFalse(current.hasHumidity());
         assertFalse(current.hasPressure());
@@ -37,8 +36,34 @@ public final class BandWeatherEncoderTest {
         assertEquals("2026-09-24T18:00:00+08:00", day.getSunriseSunset().getSunset());
         var hour = entries(frames, 2).getEntry(0);
         assertFalse(hour.hasWind());
-        assertFalse(hour.hasAqi());
         assertFalse(hour.hasSunriseSunset());
+    }
+
+    /** Band 10 drops current, daily and hourly frames without aqi: a source with no air quality sends 0. */
+    @Test public void everyFrameCarriesAqiEvenWhenTheSourceHasNoAirQuality() {
+        var frames = BandWeatherEncoder.encode(sample("c", "Asia/Shanghai", 56, 2));
+        var current = frame(frames, 0).getWeather().getCurrent();
+        assertTrue(current.hasAqi());
+        assertEquals(0, current.getAqi().getValue());
+        assertEquals("", current.getAqi().getUnit());
+        for (int subtype : new int[]{1, 2}) {
+            var rows = entries(frames, subtype);
+            assertTrue(rows.getEntryCount() > 0);
+            for (var row : rows.getEntryList()) {
+                assertTrue(row.hasAqi());
+                assertEquals(0, row.getAqi().getValue());
+                assertEquals("", row.getAqi().getUnit());
+            }
+        }
+        var source = sample("c", "Asia/Shanghai", 56, 21);
+        var measured = new BandWeatherEncoder.Sample(source.locationKey(), source.cityName(), source.locationName(),
+                source.timezone(), source.unit(), source.publishedAtMs(), source.conditionCode(),
+                source.temperature(), null, 36, null, null, null, null, source.daily(), source.hourly());
+        var observed = BandWeatherEncoder.encode(measured);
+        assertEquals(36, frame(observed, 0).getWeather().getCurrent().getAqi().getValue());
+        for (int subtype : new int[]{1, 2}) {
+            for (var row : entries(observed, subtype).getEntryList()) assertEquals(36, row.getAqi().getValue());
+        }
     }
 
     @Test public void sppWholePacketLimitsIncludeTransportOverhead() {

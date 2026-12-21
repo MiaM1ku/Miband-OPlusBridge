@@ -59,9 +59,7 @@ public final class LabActivity extends AppCompatActivity {
 
         LinearLayout notify = screen.section("消息通知");
         screen.caption(notify, "经当前会话发一条测试通知到这只手环。");
-        screen.filled(notify, "发送测试通知", () -> send("测试通知", BandNotificationCommand.post(
-                getPackageName(), "桥接测试", "lab-notify", 1,
-                "测试通知", "这是一条发往手环的测试消息。", Instant.now(), ZoneId.systemDefault()), false));
+        screen.filled(notify, "发送测试通知", this::sendTestNotification);
         screen.outlined(notify, "撤回测试通知", () -> send("撤回通知",
                 BandNotificationCommand.dismiss(getPackageName(), "lab-notify", 1), false));
 
@@ -157,6 +155,21 @@ public final class LabActivity extends AppCompatActivity {
                 ? BandLiveService.sendSessionCommand(command)
                 : BandLiveService.forwardHostNotification(this, command);
         pending.whenComplete((ignored, error) -> main.post(() -> finishSend(label, error)));
+    }
+
+    /**
+     * Phone DND holds ordinary notifications on the phone and the send still completes, so the
+     * page names DND here instead of reporting a delivery the band never saw. Calls still go out.
+     */
+    private void sendTestNotification() {
+        if (PhoneDnd.blocksNotifications(PhoneDnd.currentFilter(this))) {
+            setResultText("手机正开着勿扰，普通通知按勿扰规则留在手机上，来电照常提醒。"
+                    + "关掉勿扰后再发测试通知。");
+            return;
+        }
+        send("测试通知", BandNotificationCommand.post(
+                getPackageName(), "桥接测试", "lab-notify", 1,
+                "测试通知", "这是一条发往手环的测试消息。", Instant.now(), ZoneId.systemDefault()), false);
     }
 
     private void sendAll(String label, java.util.List<nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.XiaomiProto.Command> commands) {
