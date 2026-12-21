@@ -71,6 +71,7 @@ public final class OHealthWeatherHook {
                     String requestId = id;
                     boolean openMeteo = request.getBoolean("airQualityLookup", false);
                     String waqiToken = request.getString("waqiToken");
+                    boolean fresh = request.getBoolean("airQualityFresh", false);
                     if (context.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
                             != android.content.pm.PackageManager.PERMISSION_GRANTED
                             && context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
@@ -102,7 +103,7 @@ public final class OHealthWeatherHook {
                                         try {
                                             JSONObject snapshot = extract(response);
                                             if (!snapshot.has("aqi") && (openMeteo || waqiToken != null)) {
-                                                addAirQuality(snapshot, fix, waqiToken, openMeteo);
+                                                addAirQuality(snapshot, fix, waqiToken, openMeteo, fresh);
                                             }
                                             Bundle payload = new Bundle();
                                             payload.putString("requestId", requestId);
@@ -146,21 +147,23 @@ public final class OHealthWeatherHook {
      * Taiwan among them. Where it has none, next come a nearby WAQI
      * station (only with the user's token), then Open-Meteo's model (only when switched on).
      * The answer goes in with its source named; with none the band gets 0, shown there as "0 优".
+     * {@code fresh}: the user just changed these settings, so remembered answers are skipped once.
      */
-    private static void addAirQuality(JSONObject snapshot, Location fix, String waqiToken, boolean openMeteo)
-            throws org.json.JSONException {
+    private static void addAirQuality(JSONObject snapshot, Location fix, String waqiToken, boolean openMeteo,
+                                      boolean fresh) throws org.json.JSONException {
         double latitude = fix.getLatitude();
         double longitude = fix.getLongitude();
         AirQualityClient.Reading reading = waqiToken == null ? null
-                : WaqiAirQuality.lookup(AIR_QUALITY, latitude, longitude, waqiToken, System::currentTimeMillis);
-        if (reading == null && openMeteo) reading = OpenMeteoAirQuality.lookup(AIR_QUALITY, latitude, longitude);
+                : WaqiAirQuality.lookup(AIR_QUALITY, latitude, longitude, waqiToken, System::currentTimeMillis, fresh);
+        if (reading == null && openMeteo) reading = OpenMeteoAirQuality.lookup(AIR_QUALITY, latitude, longitude, fresh);
+        String mark = fresh ? " fresh=true" : "";
         if (reading == null) {
-            HookRuntime.log("OHEALTH_WEATHER_AQI_UNAVAILABLE");
+            HookRuntime.log("OHEALTH_WEATHER_AQI_UNAVAILABLE" + mark);
             return;
         }
         snapshot.put("aqi", reading.index()).put("aqiSource", reading.source());
         if (reading.credit() != null) snapshot.put("aqiCredit", reading.credit());
-        HookRuntime.log("OHEALTH_WEATHER_AQI source=" + reading.source());
+        HookRuntime.log("OHEALTH_WEATHER_AQI source=" + reading.source() + mark);
     }
 
     private static boolean usable(Location location) {

@@ -119,8 +119,14 @@ public final class WaqiAirQuality {
 
     public static AirQualityClient.Reading lookup(AirQualityClient client, double latitude, double longitude,
                                                   String token, LongSupplier wallClock) {
+        return lookup(client, latitude, longitude, token, wallClock, false);
+    }
+
+    /** {@code fresh}: the settings just changed, so a remembered answer or failure is skipped once. */
+    public static AirQualityClient.Reading lookup(AirQualityClient client, double latitude, double longitude,
+                                                  String token, LongSupplier wallClock, boolean fresh) {
         return client.fetch(url(latitude, longitude, token),
-                body -> parse(body, wallClock.getAsLong(), latitude, longitude));
+                body -> parse(body, wallClock.getAsLong(), latitude, longitude), fresh);
     }
 
     /**

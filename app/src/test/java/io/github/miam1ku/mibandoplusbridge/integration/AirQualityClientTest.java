@@ -44,6 +44,32 @@ public final class AirQualityClientTest {
         assertTrue(asked.get(3).contains("latitude=39.9&longitude=116.4"));
     }
 
+    @Test public void aFreshLookupAsksAgainAndRefillsTheMemory() {
+        AtomicLong now = new AtomicLong(5_000);
+        List<String> asked = new ArrayList<>();
+        String[] answer = {null};
+        var client = new AirQualityClient(url -> {
+            asked.add(url);
+            if (answer[0] == null) throw new IOException("offline");
+            return answer[0];
+        }, now::get);
+
+        assertNull(OpenMeteoAirQuality.lookup(client, 31.21, 121.44));
+        answer[0] = OpenMeteoAirQualityTest.ANSWER;
+        assertNull(OpenMeteoAirQuality.lookup(client, 31.21, 121.44));
+        assertEquals(1, asked.size());
+
+        assertEquals(42, OpenMeteoAirQuality.lookup(client, 31.21, 121.44, true).index());
+        assertEquals(2, asked.size());
+        assertEquals(42, OpenMeteoAirQuality.lookup(client, 31.21, 121.44).index());
+        assertEquals(2, asked.size());
+
+        answer[0] = "{\"status\":\"error\",\"data\":\"Invalid key\"}";
+        assertNull(WaqiAirQuality.lookup(client, 31.2, 121.4, "abcd1234", () -> 0L, true));
+        assertNull(WaqiAirQuality.lookup(client, 31.2, 121.4, "abcd1234", () -> 0L, true));
+        assertEquals(4, asked.size());
+    }
+
     @Test public void eachServiceIsRememberedSeparately() {
         List<String> asked = new ArrayList<>();
         var client = new AirQualityClient(url -> {

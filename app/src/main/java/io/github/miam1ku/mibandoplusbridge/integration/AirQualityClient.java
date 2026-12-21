@@ -16,8 +16,9 @@ import java.util.function.LongSupplier;
  * Air quality for a place whose OHealth weather comes without one.
  * Runs inside OHealth next to its location fix, so the position never reaches the bridge.
  * An answer is reused for an hour and a failure for ten minutes, so the 30-minute weather poll
- * asks each service at most once an hour. Requests and answers are never logged: a WAQI address
- * carries the user's token.
+ * asks each service at most once an hour. A fresh lookup skips that memory once, for the first
+ * request after the user changes the air quality settings, and refills it. Requests and answers
+ * are never logged: a WAQI address carries the user's token.
  */
 public final class AirQualityClient {
     /** {@code credit} names the agencies behind a station reading; null where the source needs none. */
@@ -46,10 +47,15 @@ public final class AirQualityClient {
     }
 
     /** The parsed reading, or null when the service has none or cannot be reached. */
-    public synchronized Reading fetch(String url, Function<String, Reading> parse) {
+    public Reading fetch(String url, Function<String, Reading> parse) {
+        return fetch(url, parse, false);
+    }
+
+    /** {@code fresh} asks the service even when an answer or a failure is still remembered. */
+    public synchronized Reading fetch(String url, Function<String, Reading> parse, boolean fresh) {
         if (url == null) return null;
         long now = clock.getAsLong();
-        Entry entry = recent.get(url);
+        Entry entry = fresh ? null : recent.get(url);
         if (entry != null && now - entry.atMs() >= 0
                 && now - entry.atMs() < (entry.reading() == null ? RETRY_MS : FRESH_MS)) return entry.reading();
         Reading reading;

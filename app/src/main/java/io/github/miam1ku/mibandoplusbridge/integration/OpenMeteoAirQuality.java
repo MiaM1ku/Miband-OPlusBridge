@@ -38,6 +38,12 @@ public final class OpenMeteoAirQuality {
 
     /** The lookup itself: {@code url} then {@code parse}, through the shared client's memory. */
     public static AirQualityClient.Reading lookup(AirQualityClient client, double latitude, double longitude) {
-        return client.fetch(url(latitude, longitude), OpenMeteoAirQuality::parse);
+        return lookup(client, latitude, longitude, false);
+    }
+
+    /** {@code fresh}: the settings just changed, so a remembered answer or failure is skipped once. */
+    public static AirQualityClient.Reading lookup(AirQualityClient client, double latitude, double longitude,
+                                                  boolean fresh) {
+        return client.fetch(url(latitude, longitude), OpenMeteoAirQuality::parse, fresh);
     }
 }
