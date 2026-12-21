@@ -21,8 +21,54 @@ public final class WeatherSnapshotProvider extends ContentProvider {
     public static final Uri UPDATED = Uri.parse("content://io.github.miam1ku.mibandoplusbridge.weather/snapshot");
     private static final String HEALTH = "com.heytap.health";
     private static final long WINDOW_MS = 90_000;
+    private static final String AIR_PREFS = "weather-air-quality";
+    private static final String AIR_KEY = "openMeteo";
+    private static final String WAQI_KEY = "waqiToken";
+    /** Raised on every change to the air quality settings; see {@link AirQualityRevision}. */
+    private static final String REVISION_KEY = "revision";
 
     @Override public boolean onCreate() { return true; }
+
+    /**
+     * Off until the user turns it on: with it on, OHealth sends Open-Meteo a rounded position
+     * whenever its own weather has no air quality. Bridge process only.
+     */
+    public static boolean airQualityLookup(android.content.Context context) {
+        return io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, AIR_PREFS).getBoolean(AIR_KEY, false);
+    }
+
+    public static boolean setAirQualityLookup(android.content.Context context, boolean enabled) {
+        var prefs = io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, AIR_PREFS);
+        if (prefs.getBoolean(AIR_KEY, false) == enabled) return true;
+        return prefs.edit().putBoolean(AIR_KEY, enabled)
+                .putInt(REVISION_KEY, prefs.getInt(REVISION_KEY, 0) + 1).commit();
+    }
+
+    /** Bridge process only. */
+    public static int airQualityRevision(android.content.Context context) {
+        return io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, AIR_PREFS).getInt(REVISION_KEY, 0);
+    }
+
+    /**
+     * The user's own WAQI token, or null. It stays in the app's no_backup storage and goes to
+     * OHealth only with a pending weather request. Bridge process only.
+     */
+    public static String waqiToken(android.content.Context context) {
+        String token = io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, AIR_PREFS).getString(WAQI_KEY, "");
+        return WaqiAirQuality.acceptableToken(token) ? token : null;
+    }
+
+    /** Null or blank removes the token. */
+    public static boolean setWaqiToken(android.content.Context context, String token) {
+        var prefs = io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(context, AIR_PREFS);
+        String stored = prefs.getString(WAQI_KEY, "");
+        int next = prefs.getInt(REVISION_KEY, 0) + 1;
+        if (token == null || token.isBlank()) {
+            return stored.isEmpty() || prefs.edit().remove(WAQI_KEY).putInt(REVISION_KEY, next).commit();
+        }
+        if (!WaqiAirQuality.acceptableToken(token)) return false;
+        return token.equals(stored) || prefs.edit().putString(WAQI_KEY, token).putInt(REVISION_KEY, next).commit();
+    }
 
     @Override public synchronized Bundle call(String method, String arg, Bundle extras) {
         boolean self = Binder.getCallingUid() == Process.myUid();
@@ -35,22 +81,15 @@ public final class WeatherSnapshotProvider extends ContentProvider {
                 case "requestRefresh" -> {
                     requireSelf(self);
                     // No weather polling or sending while the official app owns the band.
-                    if (!"NATIVE".equals(io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(getContext(), "ownership")
-                            .getString("mode", "OFFICIAL"))) yield status("OFFICIAL_MODE");
-                    getContext().grantUriPermission(HEALTH, URI, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    if (!nativeMode()) yield status("OFFICIAL_MODE");
                     if (isPending(prefs)) {
+                        getContext().grantUriPermission(HEALTH, URI, Intent.FLAG_GRANT_READ_URI_PERMISSION);
                         Bundle existing = status("WEATHER_REQUESTED");
                         existing.putString("requestId", prefs.getString("request", ""));
                         yield existing;
                     }
-                    String request = java.util.UUID.randomUUID().toString();
-                    long expiry = System.currentTimeMillis() + WINDOW_MS;
-                    if (!prefs.edit().putString("request", request).putString("error", "")
-                            .putLong("expiryWallMs", expiry)
-                            .putLong("expiryElapsedMs", SystemClock.elapsedRealtime() + WINDOW_MS).commit()) {
-                        yield status("WEATHER_REQUEST_STORAGE_FAILED");
-                    }
-                    getContext().getContentResolver().notifyChange(URI, null);
+                    String request = openRequest(prefs);
+                    if (request == null) yield status("WEATHER_REQUEST_STORAGE_FAILED");
                     Bundle response = status("WEATHER_REQUESTED");
                     response.putString("requestId", request);
                     yield response;
@@ -60,7 +99,17 @@ public final class WeatherSnapshotProvider extends ContentProvider {
                     boolean pending = isPending(prefs);
                     if (!pending) getContext().revokeUriPermission(HEALTH, URI, Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     Bundle response = status(pending ? "WEATHER_REQUESTED" : "NO_PENDING_REQUEST");
-                    if (pending) response.putString("requestId", prefs.getString("request", ""));
+                    if (pending) {
+                        response.putString("requestId", prefs.getString("request", ""));
+                        response.putBoolean("airQualityLookup", airQualityLookup(getContext()));
+                        String waqi = waqiToken(getContext());
+                        if (waqi != null) response.putString("waqiToken", waqi);
+                        // OHealth reads the settings now, so this request stands for this revision.
+                        int revision = airQualityRevision(getContext());
+                        response.putBoolean("airQualityFresh",
+                                AirQualityRevision.fresh(prefs.getInt("snapshotRevision", 0), revision));
+                        prefs.edit().putInt("pickedRevision", revision).commit();
+                    }
                     yield response;
                 }
                 case "publishWeather" -> {
@@ -73,11 +122,15 @@ public final class WeatherSnapshotProvider extends ContentProvider {
                     if (json == null || json.length() > 131_072) throw new IllegalArgumentException("WEATHER_SNAPSHOT_SIZE_INVALID");
                     JSONObject snapshot = new JSONObject(json);
                     validate(snapshot);
+                    int revision = airQualityRevision(getContext());
+                    int picked = prefs.getInt("pickedRevision", revision);
                     if (!prefs.edit().putString("snapshot", snapshot.toString()).putString("request", "")
-                            .putString("error", "").putLong("updatedAtMs", System.currentTimeMillis()).commit()) {
+                            .putString("error", "").putLong("updatedAtMs", System.currentTimeMillis())
+                            .putInt("snapshotRevision", AirQualityRevision.stored(snapshot, picked, revision)).commit()) {
                         yield status("WEATHER_STORAGE_FAILED");
                     }
                     getContext().revokeUriPermission(HEALTH, URI, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    if (AirQualityRevision.followUp(snapshot, picked, revision)) followUp(prefs);
                     getContext().getContentResolver().notifyChange(UPDATED, null);
                     yield status("WEATHER_STORED");
                 }
@@ -91,6 +144,10 @@ public final class WeatherSnapshotProvider extends ContentProvider {
                         yield status("WEATHER_STORAGE_FAILED");
                     }
                     getContext().revokeUriPermission(HEALTH, URI, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    int revision = airQualityRevision(getContext());
+                    if (AirQualityRevision.followUp(null, prefs.getInt("pickedRevision", revision), revision)) {
+                        followUp(prefs);
+                    }
                     getContext().getContentResolver().notifyChange(UPDATED, null);
                     yield status(error);
                 }
@@ -100,7 +157,10 @@ public final class WeatherSnapshotProvider extends ContentProvider {
                     String error = prefs.getString("error", "");
                     if (!pending && !prefs.getString("request", "").isEmpty()) error = "OHEALTH_WEATHER_TIMEOUT";
                     Bundle response = status(error);
-                    response.putString("snapshot", prefs.getString("snapshot", ""));
+                    String stored = prefs.getString("snapshot", "");
+                    response.putString("snapshot", stored);
+                    response.putBoolean("airQualityStale", AirQualityRevision.stale(stored,
+                            prefs.getInt("snapshotRevision", 0), airQualityRevision(getContext())));
                     response.putLong("updatedAtMs", prefs.getLong("updatedAtMs", 0));
                     response.putBoolean("pending", pending);
                     response.putLong("remainingMs", pending ? Math.max(0, Math.min(
@@ -144,6 +204,21 @@ public final class WeatherSnapshotProvider extends ContentProvider {
             throw new IllegalArgumentException("WEATHER_PUBLICATION_TIME_INVALID");
         }
         if (code < 0 || code > 71) throw new IllegalArgumentException("WEATHER_CONDITION_INVALID");
+        if (value.has("aqi") && (value.getInt("aqi") < 0 || value.getInt("aqi") > 500)) {
+            throw new IllegalArgumentException("WEATHER_AQI_INVALID");
+        }
+        String aqiSource = value.optString("aqiSource", "");
+        if (value.has("aqiSource") && (!value.has("aqi")
+                || !(OpenMeteoAirQuality.SOURCE.equals(aqiSource) || WaqiAirQuality.SOURCE.equals(aqiSource)))) {
+            throw new IllegalArgumentException("WEATHER_AQI_SOURCE_INVALID");
+        }
+        if (value.has("aqiCredit")) {
+            String credit = value.getString("aqiCredit");
+            if (!WaqiAirQuality.SOURCE.equals(aqiSource) || credit.isBlank()
+                    || credit.length() > WaqiAirQuality.MAX_CREDIT || credit.matches("(?s).*\\p{Cntrl}.*")) {
+                throw new IllegalArgumentException("WEATHER_AQI_CREDIT_INVALID");
+            }
+        }
         if (!Double.isFinite(temp) || temp < -130 || temp > 140) {
             throw new IllegalArgumentException("WEATHER_TEMPERATURE_INVALID");
         }
@@ -173,6 +248,34 @@ public final class WeatherSnapshotProvider extends ContentProvider {
                     "OHEALTH_WEATHER_EXTRACT_FAILED", "OHEALTH_WEATHER_REQUEST_FAILED" -> code;
             default -> "OHEALTH_WEATHER_UNAVAILABLE";
         };
+    }
+
+    private boolean nativeMode() {
+        return "NATIVE".equals(io.github.miam1ku.mibandoplusbridge.data.LocalPrefs.open(getContext(), "ownership")
+                .getString("mode", "OFFICIAL"));
+    }
+
+    /** Stores a new request and tells OHealth. Null when it could not be stored. */
+    private String openRequest(android.content.SharedPreferences prefs) {
+        getContext().grantUriPermission(HEALTH, URI, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        String request = java.util.UUID.randomUUID().toString();
+        long expiry = System.currentTimeMillis() + WINDOW_MS;
+        if (!prefs.edit().putString("request", request).putString("error", "")
+                .putLong("expiryWallMs", expiry)
+                .putLong("expiryElapsedMs", SystemClock.elapsedRealtime() + WINDOW_MS).commit()) return null;
+        getContext().getContentResolver().notifyChange(URI, null);
+        return request;
+    }
+
+    /**
+     * The air quality settings changed while OHealth was answering with the earlier ones. Ask once
+     * more right away; the bridge's pending refresh then waits for this answer before it sends.
+     */
+    private void followUp(android.content.SharedPreferences prefs) {
+        if (!nativeMode() || isPending(prefs)) return;
+        if (openRequest(prefs) != null) {
+            io.github.miam1ku.mibandoplusbridge.data.SessionLog.line(getContext(), "WEATHER_AIR_QUALITY_FOLLOW_UP");
+        }
     }
 
     private static boolean isPending(android.content.SharedPreferences prefs) {
