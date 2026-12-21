@@ -6,3 +6,8 @@ SPP V2 framing, SPP V1 envelopes, BLE V1 chunks, session cryptography and the pr
 Selection is grounded in observed Xiaomi SPP V2 + WearAuthV2 traffic, plus Gadgetbridge V1/BLE framing.
 Vendor APK, DEX, native libraries and decompiled sources are research inputs only.
 They must not be included in a bridge APK, source distribution, or KernelSU ZIP.
+
+Optional air quality (off by default) comes from two sources the user turns on:
+- World Air Quality Index Project (https://aqicn.org/), with the user's own token, crediting the agencies each station names;
+- Open-Meteo.com (https://open-meteo.com/) under CC BY 4.0, based on Copernicus Atmosphere Monitoring Service information.
+The weather page names and links both sources.

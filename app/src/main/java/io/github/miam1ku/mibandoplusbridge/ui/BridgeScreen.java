@@ -177,6 +177,131 @@ public final class BridgeScreen {
         return content;
     }
 
+    /** Header line and hidden body of a {@link #foldCard} card. */
+    public record Fold(LinearLayout content, TextView summary) {}
+
+    /**
+     * A card for something most people never need: a title, a one-line summary and a chevron.
+     * The whole header opens and closes the rest of the card, which starts hidden.
+     */
+    public Fold foldCard(String title, String summary) {
+        LinearLayout inner = card();
+        LinearLayout header = new LinearLayout(activity);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setMinimumHeight(dp(activity, 48));
+        android.util.TypedValue ripple = new android.util.TypedValue();
+        activity.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
+        header.setBackgroundResource(ripple.resourceId);
+        header.setClickable(true);
+        header.setFocusable(true);
+        TextView line = twoLines(header, title, summary);
+        android.widget.ImageView chevron = new android.widget.ImageView(activity);
+        chevron.setImageResource(io.github.miam1ku.mibandoplusbridge.R.drawable.ic_expand_more);
+        chevron.setImageTintList(ColorStateList.valueOf(color(activity, R.attr.colorOnSurfaceVariant)));
+        chevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams icon = new LinearLayout.LayoutParams(dp(activity, 24), dp(activity, 24));
+        icon.leftMargin = dp(activity, 12);
+        header.addView(chevron, icon);
+        LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(-1, -2);
+        headerParams.bottomMargin = dp(activity, 8);
+        inner.addView(header, headerParams);
+        LinearLayout content = new LinearLayout(activity);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setVisibility(View.GONE);
+        inner.addView(content, new LinearLayout.LayoutParams(-1, -2));
+        ViewCompat.setStateDescription(header, "已收起");
+        header.setOnClickListener(view -> {
+            boolean open = content.getVisibility() != View.VISIBLE;
+            content.setVisibility(open ? View.VISIBLE : View.GONE);
+            chevron.animate().rotation(open ? 180f : 0f).setDuration(150).start();
+            ViewCompat.setStateDescription(header, open ? "已展开" : "已收起");
+        });
+        return new Fold(content, line);
+    }
+
+    /**
+     * A small "详细说明" link that shows the longer text under it. Returns the hidden layout,
+     * for {@link #detailText} lines.
+     */
+    public LinearLayout details(LinearLayout parent, String title) {
+        MaterialButton toggle = new MaterialButton(activity, null, ATTR_BORDERLESS_BUTTON_STYLE);
+        toggle.setText(title);
+        toggle.setAllCaps(false);
+        toggle.setMinHeight(dp(activity, 48));
+        toggle.setMinimumWidth(0);
+        toggle.setMinWidth(0);
+        toggle.setInsetTop(0);
+        toggle.setInsetBottom(0);
+        toggle.setPadding(0, 0, dp(activity, 8), 0);
+        toggle.setIconResource(io.github.miam1ku.mibandoplusbridge.R.drawable.ic_expand_more);
+        toggle.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_END);
+        toggle.setIconSize(dp(activity, 18));
+        toggle.setIconPadding(dp(activity, 2));
+        toggle.setIconTint(ColorStateList.valueOf(color(activity, ATTR_COLOR_PRIMARY)));
+        LinearLayout content = new LinearLayout(activity);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setVisibility(View.GONE);
+        ViewCompat.setStateDescription(toggle, "已收起");
+        toggle.setOnClickListener(view -> {
+            boolean open = content.getVisibility() != View.VISIBLE;
+            content.setVisibility(open ? View.VISIBLE : View.GONE);
+            toggle.setIconResource(open ? io.github.miam1ku.mibandoplusbridge.R.drawable.ic_expand_less
+                    : io.github.miam1ku.mibandoplusbridge.R.drawable.ic_expand_more);
+            ViewCompat.setStateDescription(toggle, open ? "已展开" : "已收起");
+        });
+        parent.addView(toggle, new LinearLayout.LayoutParams(-2, -2));
+        parent.addView(content, new LinearLayout.LayoutParams(-1, -2));
+        return content;
+    }
+
+    /** Longer explanation under {@link #details}: a size below a caption. */
+    public TextView detailText(LinearLayout parent, String value) {
+        TextView text = label(parent, value, 13, false);
+        muted(text);
+        return text;
+    }
+
+    /** Thin rule between the items of one card. */
+    public View divider(LinearLayout parent) {
+        View line = new View(activity);
+        line.setBackgroundColor(color(activity, R.attr.colorOutlineVariant));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, Math.max(1, dp(activity, 1)));
+        params.topMargin = dp(activity, 4);
+        params.bottomMargin = dp(activity, 8);
+        parent.addView(line, params);
+        return line;
+    }
+
+    /**
+     * A name and a one-line description, with a switch on the right. Tapping anywhere on the
+     * row flips the switch; screen readers reach the switch itself, named after the row.
+     */
+    public MaterialSwitch switchItem(LinearLayout parent, String title, String brief) {
+        MaterialSwitch toggle = new MaterialSwitch(activity);
+        toggle.setMinHeight(dp(activity, 48));
+        toggle.setContentDescription(title);
+        item(parent, title, brief, toggle, toggle::toggle);
+        return toggle;
+    }
+
+    /** A name and a one-line description, with a small outlined button on the right. */
+    public MaterialButton buttonItem(LinearLayout parent, String title, String brief,
+            String action, Runnable run) {
+        MaterialButton button = new MaterialButton(activity, null, R.attr.materialButtonOutlinedStyle);
+        button.setText(action);
+        button.setAllCaps(false);
+        button.setMinHeight(dp(activity, 48));
+        button.setMinimumWidth(0);
+        button.setMinWidth(0);
+        button.setInsetTop(dp(activity, 4));
+        button.setInsetBottom(dp(activity, 4));
+        button.setCornerRadius(dp(activity, 20));
+        button.setOnClickListener(view -> run.run());
+        item(parent, title, brief, button, run);
+        return button;
+    }
+
     // ---- small widgets ----
 
     /** Rounded status label. */
@@ -318,6 +443,38 @@ public final class BridgeScreen {
         params.bottomMargin = dp(activity, 12);
         parent.addView(card, params);
         return inner;
+    }
+
+    /** Title over a muted line, filling the row's free width. Returns the muted line. */
+    private TextView twoLines(LinearLayout row, String title, String brief) {
+        LinearLayout texts = new LinearLayout(activity);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView head = label(texts, title, 16, true);
+        ((LinearLayout.LayoutParams) head.getLayoutParams()).bottomMargin = dp(activity, 2);
+        TextView line = caption(texts, brief);
+        ((LinearLayout.LayoutParams) line.getLayoutParams()).bottomMargin = 0;
+        row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
+        return line;
+    }
+
+    private void item(LinearLayout parent, String title, String brief, View control, Runnable onRow) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(activity, 56));
+        android.util.TypedValue ripple = new android.util.TypedValue();
+        activity.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
+        row.setBackgroundResource(ripple.resourceId);
+        row.setOnClickListener(view -> onRow.run());
+        // The control carries the row's name for screen readers; the row is only a larger touch target.
+        row.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        twoLines(row, title, brief);
+        LinearLayout.LayoutParams end = new LinearLayout.LayoutParams(-2, -2);
+        end.leftMargin = dp(activity, 12);
+        row.addView(control, end);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(activity, 4);
+        parent.addView(row, params);
     }
 
     private MaterialButton material(LinearLayout parent, String title, int styleAttr, Runnable action) {
