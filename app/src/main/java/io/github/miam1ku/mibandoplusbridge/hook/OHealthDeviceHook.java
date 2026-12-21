@@ -319,6 +319,54 @@ public final class OHealthDeviceHook {
             XposedHelpers.findAndHookMethod(manager6117, "B",
                     String.class, String.class, String.class, guard);
         });
+        // 6.11.x AccountDeviceRequestManager reconciles local records against the cloud list and
+        // deletes any missing device via DMLocalDeviceManager -> DeviceManagerAbilityImpl ->
+        // BluetoothUtil.deletePairedDeviceInPhone, which calls BluetoothDevice.removeBond() via
+        // reflection and bypasses PairManager/BluetoothNative/DMManagerImpl above.
+        HookRuntime.tryHook("OHEALTH_BOND_GUARD_BTUTIL_UNAVAILABLE", () ->
+                guardFirstArgVoid(loader,
+                        "com.heytap.health.devicemanager.util.BluetoothUtil",
+                        "deletePairedDeviceInPhone",
+                        "com.heytap.health.devicemanager.util.m", "c",
+                        new Class<?>[]{String.class},
+                        "OHEALTH_BOND_GUARD btUtilDeletePaired"));
+        HookRuntime.tryHook("OHEALTH_BOND_GUARD_ABILITY_UNAVAILABLE", () ->
+                guardFirstArgVoid(loader,
+                        "com.heytap.health.devicemanager.util.DeviceManagerAbilityImpl",
+                        "deleteDeviceInPhone",
+                        "com.heytap.health.devicemanager.util.o", "b",
+                        new Class<?>[]{String.class, String.class},
+                        "OHEALTH_BOND_GUARD abilityDeleteDevice"));
+        HookRuntime.tryHook("OHEALTH_BOND_GUARD_LOCAL_UNAVAILABLE", () ->
+                guardFirstArgVoid(loader,
+                        "com.heytap.health.devicemanagerimpl.processor.DMLocalDeviceManager",
+                        "deleteUserBoundDeviceByMac",
+                        "com.heytap.health.devicemanagerimpl.processor.o", "c",
+                        new Class<?>[]{String.class},
+                        "OHEALTH_BOND_GUARD localDeleteBound"));
+    }
+
+    private static void guardFirstArgVoid(
+            ClassLoader loader,
+            String plainClass, String plainMethod,
+            String obfClass, String obfMethod, Class<?>[] obfParams,
+            String logToken) {
+        XC_MethodHook guard = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length == 0 || !bandIn(param.args[0])) return;
+                param.setResult(null);
+                HookRuntime.log(logToken);
+            }
+        };
+        Class<?> plain = firstClass(loader, plainClass);
+        if (plain != null && !XposedBridge.hookAllMethods(plain, plainMethod, guard).isEmpty()) {
+            return;
+        }
+        Class<?> obf = XposedHelpers.findClass(obfClass, loader);
+        Object[] sig = new Object[obfParams.length + 1];
+        System.arraycopy(obfParams, 0, sig, 0, obfParams.length);
+        sig[obfParams.length] = guard;
+        XposedHelpers.findAndHookMethod(obf, obfMethod, sig);
     }
 
     /** True when any MAC in a vararg array is this band. */
@@ -566,18 +614,41 @@ public final class OHealthDeviceHook {
 
     private static void installEmptyCloudCleanup(ClassLoader loader) {
         try {
-            Class<?> fragment = XposedHelpers.findClass(
-                    "com.heytap.health.device.tab.NewDeviceFragment", loader);
-            XposedBridge.hookAllMethods(fragment, "cleanAndDisconnect", new XC_MethodHook() {
+            Class<?> fragment = firstClass(loader, "com.heytap.health.device.tab.NewDeviceFragment");
+            if (fragment != null) {
+                List<?> hooked = XposedBridge.hookAllMethods(fragment, "cleanAndDisconnect", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!skipEmptyCloudCleanup(registeredBand())) return;
+                        param.setResult(null);
+                        HookRuntime.log("OHEALTH_CLEAN_DISCONNECT_SKIPPED");
+                    }
+                });
+                if (!hooked.isEmpty()) return;
+            }
+            // 6.11.7 / 6.11.11 inline cleanAndDisconnect into this coroutine lambda.
+            Class<?> coroutine = XposedHelpers.findClass(
+                    "com.heytap.health.device.tab.NewDeviceFragment$getUserDeviceListByType$1$onSuccess$2",
+                    loader);
+            Object unit = kotlinUnit(loader);
+            XposedHelpers.findAndHookMethod(coroutine, "invokeSuspend", Object.class, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     if (!skipEmptyCloudCleanup(registeredBand())) return;
-                    param.setResult(null);
+                    param.setResult(unit);
                     HookRuntime.log("OHEALTH_CLEAN_DISCONNECT_SKIPPED");
                 }
             });
+            HookRuntime.log("OHEALTH_CLEAN_DISCONNECT_HOOK_INSTALLED coroutine");
         } catch (Throwable failure) {
             HookRuntime.log("OHEALTH_CLEAN_DISCONNECT_HOOK_UNAVAILABLE "
                     + failure.getClass().getSimpleName());
+        }
+    }
+
+    private static Object kotlinUnit(ClassLoader loader) {
+        try {
+            return Class.forName("kotlin.Unit", false, loader).getField("INSTANCE").get(null);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
