@@ -45,14 +45,14 @@ public final class BandWeatherEncoderTest {
         var current = frame(frames, 0).getWeather().getCurrent();
         assertTrue(current.hasAqi());
         assertEquals(0, current.getAqi().getValue());
-        assertEquals("", current.getAqi().getUnit());
+        assertEquals("暂无", current.getAqi().getUnit());
         for (int subtype : new int[]{1, 2}) {
             var rows = entries(frames, subtype);
             assertTrue(rows.getEntryCount() > 0);
             for (var row : rows.getEntryList()) {
                 assertTrue(row.hasAqi());
                 assertEquals(0, row.getAqi().getValue());
-                assertEquals("", row.getAqi().getUnit());
+                assertEquals("暂无", row.getAqi().getUnit());
             }
         }
         var source = sample("c", "Asia/Shanghai", 56, 21);
@@ -61,9 +61,29 @@ public final class BandWeatherEncoderTest {
                 source.temperature(), null, 36, null, null, null, null, source.daily(), source.hourly());
         var observed = BandWeatherEncoder.encode(measured);
         assertEquals(36, frame(observed, 0).getWeather().getCurrent().getAqi().getValue());
+        assertEquals("优", frame(observed, 0).getWeather().getCurrent().getAqi().getUnit());
         for (int subtype : new int[]{1, 2}) {
-            for (var row : entries(observed, subtype).getEntryList()) assertEquals(36, row.getAqi().getValue());
+            for (var row : entries(observed, subtype).getEntryList()) {
+                assertEquals(36, row.getAqi().getValue());
+                assertEquals("优", row.getAqi().getUnit());
+            }
         }
+    }
+
+    @Test public void airQualityLevelsFollowTheChineseBandEdges() {
+        assertEquals("暂无", BandWeatherEncoder.airQualityLevel(null));
+        assertEquals("优", BandWeatherEncoder.airQualityLevel(0));
+        assertEquals("优", BandWeatherEncoder.airQualityLevel(50));
+        assertEquals("良", BandWeatherEncoder.airQualityLevel(51));
+        assertEquals("良", BandWeatherEncoder.airQualityLevel(100));
+        assertEquals("轻度污染", BandWeatherEncoder.airQualityLevel(101));
+        assertEquals("轻度污染", BandWeatherEncoder.airQualityLevel(150));
+        assertEquals("中度污染", BandWeatherEncoder.airQualityLevel(151));
+        assertEquals("中度污染", BandWeatherEncoder.airQualityLevel(200));
+        assertEquals("重度污染", BandWeatherEncoder.airQualityLevel(201));
+        assertEquals("重度污染", BandWeatherEncoder.airQualityLevel(300));
+        assertEquals("严重污染", BandWeatherEncoder.airQualityLevel(301));
+        assertEquals("严重污染", BandWeatherEncoder.airQualityLevel(500));
     }
 
     @Test public void sppWholePacketLimitsIncludeTransportOverhead() {
@@ -311,7 +331,7 @@ public final class BandWeatherEncoderTest {
         assertEquals(94, current.getHumidity().getValue());
         assertEquals("%", current.getHumidity().getUnit());
         assertEquals(36, current.getAqi().getValue());
-        assertEquals("", current.getAqi().getUnit());
+        assertEquals("优", current.getAqi().getUnit());
         assertEquals(3, current.getWind().getValue());
         assertEquals("180.0", current.getWind().getUnit());
         assertEquals(101300f, current.getPressure(), 0.1f);
@@ -328,7 +348,7 @@ public final class BandWeatherEncoderTest {
         assertEquals("phone-location", current.getMetadata().getLocationKey());
         assertEquals("Source city", current.getMetadata().getCityName());
         assertEquals(36, current.getAqi().getValue());
-        assertEquals("", current.getAqi().getUnit());
+        assertEquals("优", current.getAqi().getUnit());
         var unbound = BandWeatherEncoder.bindObservedCity(generic,
                 XiaomiProto.WeatherLocations.getDefaultInstance(), "", "");
         assertEquals("phone-location", unbound.locationKey());
