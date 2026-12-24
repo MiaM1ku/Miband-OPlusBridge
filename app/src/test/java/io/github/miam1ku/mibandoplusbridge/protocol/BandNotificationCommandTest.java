@@ -109,6 +109,18 @@ public final class BandNotificationCommandTest {
         assertEquals(original, BandNotificationCommand.fitToPayload(original, original.getSerializedSize()));
         var fitted = BandNotificationCommand.fitToPayload(original, original.getSerializedSize() - 1);
         assertEquals("\ud83d\ude03", fitted.getNotification().getNotification2().getNotification3().getTitle());
-        assertFalse(fitted.getNotification().getNotification2().getNotification3().hasBody());
+        assertTrue(fitted.getNotification().getNotification2().getNotification3().hasBody());
+        assertEquals("", fitted.getNotification().getNotification2().getNotification3().getBody());
+    }
+
+    @Test public void blankTitleAndBodyAreSentAsEmptyFields() {
+        for (String blank : new String[] {null, "", "  "}) {
+            var data = BandNotificationCommand.post("allowed", "App", "key", 1, blank, blank,
+                    Instant.EPOCH, ZoneId.of("UTC")).getNotification().getNotification2().getNotification3();
+            assertTrue(data.hasTitle());
+            assertTrue(data.hasBody());
+            assertEquals("", data.getTitle());
+            assertEquals("", data.getBody());
+        }
     }
 }

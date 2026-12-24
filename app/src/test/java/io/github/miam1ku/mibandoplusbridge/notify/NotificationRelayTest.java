@@ -121,10 +121,12 @@ public final class NotificationRelayTest {
         assertEquals("Public body", h.data(0).getBody());
         h.relay.posted(new NotificationRelay.Event("allowed", "App", "b", "Title only", "Private body", null, null, 1, 0, true, false, false, 3));
         assertEquals("Title only", h.data(1).getTitle());
-        assertFalse(h.data(1).hasBody());
+        assertTrue(h.data(1).hasBody());
+        assertEquals("", h.data(1).getBody());
         h.relay.configure(true, Set.of("allowed"), false);
         h.relay.posted(event("c", "hidden by setting", 2));
-        assertFalse(h.data(2).hasBody());
+        assertTrue(h.data(2).hasBody());
+        assertEquals("", h.data(2).getBody());
     }
 
     @Test public void revokedSettingsDropPendingUpdatesEvenAfterAck() {
