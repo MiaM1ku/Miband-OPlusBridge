@@ -35,6 +35,7 @@ import io.github.miam1ku.mibandoplusbridge.integration.BandDetailsActivity;
 import io.github.miam1ku.mibandoplusbridge.integration.CredentialProvider;
 import io.github.miam1ku.mibandoplusbridge.integration.DeviceCardProvider;
 import io.github.miam1ku.mibandoplusbridge.integration.HealthQueueProvider;
+import io.github.miam1ku.mibandoplusbridge.notify.BandLockedOnly;
 import io.github.miam1ku.mibandoplusbridge.notify.BandNotificationListener;
 import io.github.miam1ku.mibandoplusbridge.notify.LockedBody;
 import io.github.miam1ku.mibandoplusbridge.notify.SleepMusic;
@@ -73,6 +74,7 @@ public final class MainActivity extends AppCompatActivity {
     private TextView connectionHint;
     private TextView metricsLine;
     private TextView healthLine;
+    private TextView bandRuleLine;
     private TextView ownershipStatus;
     private Button homePrimary;
     // setup card
@@ -160,12 +162,14 @@ public final class MainActivity extends AppCompatActivity {
         connectionHint = screen.caption(card, "");
         metricsLine = screen.caption(card, "");
         healthLine = screen.caption(card, "");
+        bandRuleLine = screen.caption(card, "");
         ownershipStatus = screen.bodyText(card, "");
         ownershipStatus.setTextSize(14);
         homePrimary = screen.filled(card, Copy.setupLabel(SetupProgress.Step.ROOT), this::runHomePrimary);
         connectionHint.setVisibility(View.GONE);
         metricsLine.setVisibility(View.GONE);
         healthLine.setVisibility(View.GONE);
+        bandRuleLine.setVisibility(View.GONE);
     }
 
     private void buildSetupCard() {
@@ -1076,6 +1080,7 @@ public final class MainActivity extends AppCompatActivity {
         if (isDestroyed() || worker.isShutdown()) return;
         updateControls();
         refreshNotices();
+        bandRuleLine.setVisibility(View.GONE);
         if (!isUnlocked()) {
             deviceName.setText("小米手环");
             screen.setChip(statusChip, "解锁后显示", Tone.NEUTRAL);
@@ -1100,6 +1105,8 @@ public final class MainActivity extends AppCompatActivity {
             }
             setOptionalCaption(metricsLine, metricsText(state));
             setOptionalCaption(healthLine, healthExtras());
+            setOptionalCaption(bandRuleLine, BandLockedOnly.enabled(this)
+                    ? "手环已开启「仅锁屏时通知」，亮屏时的通知会留在手机上。" : "");
             return;
         }
         deviceName.setText("小米手环");

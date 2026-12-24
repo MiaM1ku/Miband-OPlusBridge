@@ -278,6 +278,7 @@ public final class BandNotificationListener extends NotificationListenerService 
                 policyStore.getBoolean("policyDefaultsKnown", false)
                         ? splitSet(policyStore.getString("policyDefaultsList", "")) : null,
                 mms, item.getPackageName(), interactive, locked(this));
+        if (policy == null && BandLockedOnly.blocks(this)) policy = "band-locked-only";
         if (policy != null || notification == null) return policy;
         boolean sms = false;
         for (String candidate : mms) if (item.getPackageName().equals(candidate)) sms = true;
