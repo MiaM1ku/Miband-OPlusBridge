@@ -276,6 +276,7 @@ public final class BandNotificationListener extends NotificationListenerService 
                 policyStore.getBoolean("policyDefaultsKnown", false)
                         ? splitSet(policyStore.getString("policyDefaultsList", "")) : null,
                 mms, item.getPackageName(), interactive, locked(this));
+        if (policy == null && BandLockedOnly.blocks(this)) policy = "band-locked-only";
         if (policy != null || notification == null) return policy;
         boolean sms = false;
         for (String candidate : mms) if (item.getPackageName().equals(candidate)) sms = true;
@@ -413,7 +414,7 @@ public final class BandNotificationListener extends NotificationListenerService 
     }
 
 
-    private static boolean locked(Context context) {
+    static boolean locked(Context context) {
         KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
         return keyguard == null || keyguard.isDeviceLocked();
     }
