@@ -5,12 +5,14 @@ import android.content.Context;
 import io.github.miam1ku.mibandoplusbridge.data.LocalPrefs;
 
 /**
- * Text of a notification that arrives while the phone is locked.
- * The band gets the full text by default. With the switch on it gets the title and {@link #HIDDEN}.
+ * Title and text of a notification that arrives while the phone is locked.
+ * The band gets both in full by default. With the switch on it gets the app name,
+ * {@link #HIDDEN_TITLE} and {@link #HIDDEN}, because a chat title already names the sender.
  */
 public final class LockedBody {
     public static final String PREFS = "features";
     public static final String KEY = "hideLockedBody";
+    public static final String HIDDEN_TITLE = "收到一条新通知";
     public static final String HIDDEN = "内容已隐藏";
 
     private LockedBody() {}
@@ -23,14 +25,17 @@ public final class LockedBody {
         return LocalPrefs.open(context, PREFS).edit().putBoolean(KEY, enabled).commit();
     }
 
-    /** True when a post sent now has to leave its text on the phone. */
+    /** True when a post sent now has to leave its title and text on the phone. */
     public static boolean hide(Context context) {
         return enabled(context) && BandNotificationListener.locked(context);
     }
 
-    /** A post that never had a text stays empty, so the band does not claim something was hidden. */
-    public static String shown(String body, boolean hide) {
-        if (body == null || body.isBlank()) return "";
-        return hide ? HIDDEN : body;
+    public static String title(String title, boolean hide) {
+        return hide ? HIDDEN_TITLE : title == null ? "" : title;
+    }
+
+    /** A post without a text reads the same as any other hidden post. */
+    public static String body(String body, boolean hide) {
+        return hide ? HIDDEN : body == null ? "" : body;
     }
 }

@@ -119,22 +119,35 @@ public final class NotificationRelayTest {
                 time, 0, true, false, false, 3);
     }
 
-    @Test public void lockedPrivatePostKeepsItsBodyUnlessHidden() {
+    @Test public void lockedPrivatePostKeepsItsTextUnlessHidden() {
         Harness h = new Harness();
         h.relay.posted(new NotificationRelay.Event("allowed", "App", "a", "Title", "Private body", 1, 0, false, false, false, 3));
         assertEquals("Private body", h.data(0).getBody());
         h.relay.posted(hidden("b", "Private body", 1));
-        assertEquals("Title", h.data(1).getTitle());
-        assertEquals(LockedBody.HIDDEN, h.data(1).getBody());
+        h.relay.posted(hidden("c", "", 1));
+        for (int i = 1; i < 3; i++) {
+            assertEquals("App", h.data(i).getAppName());
+            assertEquals(LockedBody.HIDDEN_TITLE, h.data(i).getTitle());
+            assertEquals(LockedBody.HIDDEN, h.data(i).getBody());
+            assertFalse(h.commands.get(i).toString().contains("Title"));
+        }
+    }
+
+    @Test public void hiddenMessagesThatDifferOnlyByTitleBothReachTheBand() {
+        Harness h = new Harness();
+        for (String title : new String[]{"Sender A", "Sender B"}) {
+            h.relay.posted(new NotificationRelay.Event("allowed", "App", "key", title, "same", 1, 0, true, false, false, 3));
+        }
+        h.ack(0);
+        assertEquals(2, h.commands.size());
     }
 
     @Test public void everyPostCarriesABodyField() {
         Harness h = new Harness();
         h.relay.posted(event("a", "", 1));
-        h.relay.posted(hidden("b", "", 1));
         h.relay.configure(true, Set.of("allowed"), false);
         h.relay.posted(event("c", "hidden by setting", 2));
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 2; i++) {
             assertTrue(h.data(i).hasBody());
             assertEquals("", h.data(i).getBody());
         }

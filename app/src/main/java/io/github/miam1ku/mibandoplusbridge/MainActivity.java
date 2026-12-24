@@ -228,8 +228,8 @@ public final class MainActivity extends AppCompatActivity {
         refreshWorkoutGpsUi();
 
         LinearLayout lockedCard = screen.card();
-        MaterialSwitch lockedBody = screen.switchRow(lockedCard, "锁屏时隐藏通知正文",
-                "打开后，手机锁屏时手环只显示标题，正文显示为「" + LockedBody.HIDDEN + "」。");
+        MaterialSwitch lockedBody = screen.switchRow(lockedCard, "锁屏时隐藏通知内容",
+                "打开后，手机锁屏时手环只显示应用名。此开关独立于手机自己的锁屏通知设置。");
         lockedBody.setChecked(LockedBody.enabled(this));
         lockedBody.setOnCheckedChangeListener((button, checked) -> {
             if (lockedBodyWriting) return;

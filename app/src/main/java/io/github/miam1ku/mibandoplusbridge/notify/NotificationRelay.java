@@ -16,7 +16,7 @@ import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.XiaomiProto;
 public final class NotificationRelay {
     public interface Sender { CompletionStage<Void> send(XiaomiProto.Command command); }
     public record Event(String packageName, String appName, String key, String title, String body,
-                        long postedAtMs, int visibility, boolean hideBody,
+                        long postedAtMs, int visibility, boolean hideText,
                         boolean foreground, boolean summary, int importance) {}
     /** {@code hidden} is the text the command leaves out, so two messages that look alike still differ. */
     private record Message(XiaomiProto.Command command, String hidden) {}
@@ -102,13 +102,13 @@ public final class NotificationRelay {
         XiaomiProto.Command command;
         try {
             command = BandNotificationCommand.fitToPayload(BandNotificationCommand.post(
-                    event.packageName(), event.appName(), event.key(), entry.id, title,
-                    LockedBody.shown(body, event.hideBody()),
+                    event.packageName(), event.appName(), event.key(), entry.id,
+                    LockedBody.title(title, event.hideText()), LockedBody.body(body, event.hideText()),
                     Instant.ofEpochMilli(event.postedAtMs()), ZoneId.systemDefault()), payloadLimit.getAsInt());
         } catch (IllegalArgumentException rejected) {
             failure = "NOTIFICATION_PAYLOAD_REJECTED"; return;
         }
-        Message message = new Message(command, event.hideBody() ? body : "");
+        Message message = new Message(command, event.hideText() ? title + "\n" + body : "");
         if (sameContent(message, entry.desired) || (!entry.busy && sameContent(message, entry.delivered))) return;
         entries.put(event.key(), entry);
         entry.desired = message; entry.removed = false;

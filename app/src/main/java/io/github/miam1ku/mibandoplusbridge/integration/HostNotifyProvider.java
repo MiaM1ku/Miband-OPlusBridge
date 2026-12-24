@@ -114,6 +114,8 @@ public final class HostNotifyProvider extends ContentProvider {
                                     + " action=" + callDecision.action()
                             : "NOTIFY_HOST pkg=" + pkg + " app=" + (app.equals(pkg) ? "package" : "label")
                                     + " removed=" + removed + " call=false");
+            boolean hideText = !call && !removed
+                    && io.github.miam1ku.mibandoplusbridge.notify.LockedBody.hide(getContext());
             var command = call
                     ? (callDecision.action() == io.github.miam1ku.mibandoplusbridge.notify.HostCallState.Action.END_CALL
                             ? BandNotificationCommand.endCall()
@@ -124,10 +126,10 @@ public final class HostNotifyProvider extends ContentProvider {
                     : (removed
                             ? BandNotificationCommand.dismiss(pkg, key, id)
                             : BandNotificationCommand.post(pkg, app, key, id,
-                                    extras.getString("title", ""),
-                                    io.github.miam1ku.mibandoplusbridge.notify.LockedBody.shown(
-                                            extras.getString("body", ""),
-                                            io.github.miam1ku.mibandoplusbridge.notify.LockedBody.hide(getContext())),
+                                    io.github.miam1ku.mibandoplusbridge.notify.LockedBody.title(
+                                            extras.getString("title", ""), hideText),
+                                    io.github.miam1ku.mibandoplusbridge.notify.LockedBody.body(
+                                            extras.getString("body", ""), hideText),
                                     when, ZoneId.systemDefault()));
             if (call && callDecision.action()
                     == io.github.miam1ku.mibandoplusbridge.notify.HostCallState.Action.REPLACE_WITH_CALL) {

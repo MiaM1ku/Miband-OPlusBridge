@@ -233,7 +233,7 @@ public final class BandNotificationListener extends NotificationListenerService 
         SessionLog.line(this, "NOTIFY_POST pkg=" + item.getPackageName()
                 + " app=" + (appName.equals(item.getPackageName()) ? "package" : "label")
                 + " locked=" + locked(this)
-                + " body=" + (event.body().isBlank() ? "none" : event.hideBody() ? "hidden" : "full"));
+                + " body=" + (event.hideText() ? "hidden" : event.body().isBlank() ? "none" : "full"));
         relay.posted(event);
     }
 
