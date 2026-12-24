@@ -30,16 +30,16 @@ public final class NotificationRelayTest {
     }
     private static NotificationRelay.Event event(String key, String body, long time) {
         return new NotificationRelay.Event("allowed", "App", key, "Title", body,
-                null, null, time, 1, false, false, false, 3);
+                time, 1, false, false, false, 3);
     }
 
     @Test public void onlyAllowedAlertingNonSecretContentIsForwarded() {
         Harness h = new Harness();
-        h.relay.posted(new NotificationRelay.Event("other", "App", "a", "Title", "secret", null, null, 1, 1, false, false, false, 3));
-        h.relay.posted(new NotificationRelay.Event("allowed", "App", "b", "Title", "secret", null, null, 1, -1, false, false, false, 3));
-        h.relay.posted(new NotificationRelay.Event("allowed", "App", "c", "Title", "low", null, null, 1, 1, false, false, false, 2));
-        h.relay.posted(new NotificationRelay.Event("allowed", "App", "d", "Title", "fgs", null, null, 1, 1, false, true, false, 3));
-        h.relay.posted(new NotificationRelay.Event("allowed", "App", "e", "Title", "summary", null, null, 1, 1, false, false, true, 3));
+        h.relay.posted(new NotificationRelay.Event("other", "App", "a", "Title", "secret", 1, 1, false, false, false, 3));
+        h.relay.posted(new NotificationRelay.Event("allowed", "App", "b", "Title", "secret", 1, -1, false, false, false, 3));
+        h.relay.posted(new NotificationRelay.Event("allowed", "App", "c", "Title", "low", 1, 1, false, false, false, 2));
+        h.relay.posted(new NotificationRelay.Event("allowed", "App", "d", "Title", "fgs", 1, 1, false, true, false, 3));
+        h.relay.posted(new NotificationRelay.Event("allowed", "App", "e", "Title", "summary", 1, 1, false, false, true, 3));
         assertTrue(h.commands.isEmpty());
         h.relay.posted(event("f", "visible", 1));
         assertEquals("visible", h.data(0).getBody());
@@ -114,17 +114,54 @@ public final class NotificationRelayTest {
         assertEquals("C", h.data(1).getBody());
     }
 
-    @Test public void lockedPrivateUsesPublicContentOrTitleOnly() {
+    private static NotificationRelay.Event hidden(String key, String body, long time) {
+        return new NotificationRelay.Event("allowed", "App", key, "Title", body,
+                time, 0, true, false, false, 3);
+    }
+
+    @Test public void lockedPrivatePostKeepsItsTextUnlessHidden() {
         Harness h = new Harness();
-        h.relay.posted(new NotificationRelay.Event("allowed", "App", "a", "Private title", "Private body", "Public title", "Public body", 1, 0, true, false, false, 3));
-        assertEquals("Public title", h.data(0).getTitle());
-        assertEquals("Public body", h.data(0).getBody());
-        h.relay.posted(new NotificationRelay.Event("allowed", "App", "b", "Title only", "Private body", null, null, 1, 0, true, false, false, 3));
-        assertEquals("Title only", h.data(1).getTitle());
-        assertFalse(h.data(1).hasBody());
+        h.relay.posted(new NotificationRelay.Event("allowed", "App", "a", "Title", "Private body", 1, 0, false, false, false, 3));
+        assertEquals("Private body", h.data(0).getBody());
+        h.relay.posted(hidden("b", "Private body", 1));
+        h.relay.posted(hidden("c", "", 1));
+        for (int i = 1; i < 3; i++) {
+            assertEquals("App", h.data(i).getAppName());
+            assertEquals(LockedBody.HIDDEN_TITLE, h.data(i).getTitle());
+            assertEquals(LockedBody.HIDDEN, h.data(i).getBody());
+            assertFalse(h.commands.get(i).toString().contains("Title"));
+        }
+    }
+
+    @Test public void hiddenMessagesThatDifferOnlyByTitleBothReachTheBand() {
+        Harness h = new Harness();
+        for (String title : new String[]{"Sender A", "Sender B"}) {
+            h.relay.posted(new NotificationRelay.Event("allowed", "App", "key", title, "same", 1, 0, true, false, false, 3));
+        }
+        h.ack(0);
+        assertEquals(2, h.commands.size());
+    }
+
+    @Test public void everyPostCarriesABodyField() {
+        Harness h = new Harness();
+        h.relay.posted(event("a", "", 1));
         h.relay.configure(true, Set.of("allowed"), false);
         h.relay.posted(event("c", "hidden by setting", 2));
-        assertFalse(h.data(2).hasBody());
+        for (int i = 0; i < 2; i++) {
+            assertTrue(h.data(i).hasBody());
+            assertEquals("", h.data(i).getBody());
+        }
+    }
+
+    @Test public void hiddenMessagesOnOneKeyEachReachTheBandOnce() {
+        Harness h = new Harness();
+        h.relay.posted(hidden("key", "first", 1)); h.ack(0);
+        h.relay.posted(hidden("key", "second", 2)); h.ack(1);
+        h.relay.posted(hidden("key", "second", 3));
+        assertEquals(2, h.commands.size());
+        assertEquals(h.data(0).getId(), h.data(1).getId());
+        assertEquals(LockedBody.HIDDEN, h.data(1).getBody());
+        for (var command : h.commands) assertFalse(command.toString().contains("second"));
     }
 
     @Test public void revokedSettingsDropPendingUpdatesEvenAfterAck() {

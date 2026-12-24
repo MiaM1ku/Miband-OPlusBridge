@@ -33,4 +33,18 @@ public final class NotifyDedupeTest {
         assertTrue("Dismiss of the new post must not be dropped as duplicate",
                 dedupe.first(dismiss, 1_140L));
     }
+
+    @Test public void hiddenMessagesWithDifferentPostTimesAreNotDuplicates() {
+        NotifyDedupe dedupe = new NotifyDedupe();
+        assertTrue(dedupe.first(post(LockedBody.HIDDEN, 10), 1_000L));
+        assertFalse(dedupe.first(post(LockedBody.HIDDEN, 10), 1_050L));
+        assertTrue(dedupe.first(post(LockedBody.HIDDEN, 11), 2_000L));
+        assertTrue(dedupe.first(post("same text", 10), 2_100L));
+        assertFalse(dedupe.first(post("same text", 11), 2_200L));
+    }
+
+    private static XiaomiProto.Command post(String body, long second) {
+        return BandNotificationCommand.post("com.tencent.mm", "App", "k1", 7, "Alice", body,
+                Instant.ofEpochSecond(second), ZoneId.of("UTC"));
+    }
 }

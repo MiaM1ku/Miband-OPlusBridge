@@ -33,9 +33,10 @@ public final class BandNotificationCommand {
                 .setPackage(packageName).setAppName(appName)
                 .setUnknown4("")
                 .setId(id).setKey(key).setOpenOnPhone(false)
-                .setTimestamp(TIMESTAMP.format(when.atZone(zone)));
-        if (title != null && !title.isBlank()) notification.setTitle(title);
-        if (body != null && !body.isBlank()) notification.setBody(body);
+                .setTimestamp(TIMESTAMP.format(when.atZone(zone)))
+                // The band drops a post without a body field, so both are sent even when empty.
+                .setTitle(title == null || title.isBlank() ? "" : title)
+                .setBody(body == null || body.isBlank() ? "" : body);
         return XiaomiProto.Command.newBuilder().setType(7).setSubtype(0)
                 .setNotification(XiaomiProto.Notification.newBuilder().setNotification2(
                         XiaomiProto.Notification2.newBuilder().setNotification3(notification))).build();
@@ -130,7 +131,7 @@ public final class BandNotificationCommand {
             throw new IllegalArgumentException("NOTIFICATION_IDENTITY_TOO_LARGE");
         }
         var original = command.getNotification().getNotification2().getNotification3();
-        var data = original.toBuilder().clearTitle().clearBody();
+        var data = original.toBuilder().setTitle("").setBody("");
         if (replaceContent(command, data.build()).getSerializedSize() > limit) {
             throw new IllegalArgumentException("NOTIFICATION_IDENTITY_TOO_LARGE");
         }
@@ -151,11 +152,7 @@ public final class BandNotificationCommand {
             else high = count - 1;
         }
         String prefix = text.substring(0, text.offsetByCodePoints(0, low));
-        if (title) {
-            if (low == 0) data.clearTitle(); else data.setTitle(prefix);
-        } else {
-            if (low == 0) data.clearBody(); else data.setBody(prefix);
-        }
+        if (title) data.setTitle(prefix); else data.setBody(prefix);
     }
 
     private static XiaomiProto.Command replaceContent(XiaomiProto.Command command,

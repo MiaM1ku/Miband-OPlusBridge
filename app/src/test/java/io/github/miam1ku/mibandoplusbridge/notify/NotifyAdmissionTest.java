@@ -44,7 +44,7 @@ public final class NotifyAdmissionTest {
 
     private static NotificationRelay.Event event(String key) {
         return new NotificationRelay.Event("pkg", "App", key, "Title", "body",
-                null, null, Instant.EPOCH.toEpochMilli(), 1, false, false, false, 3);
+                Instant.EPOCH.toEpochMilli(), 1, false, false, false, 3);
     }
 
     @Test public void samePostTwiceIsOneDeliveryAndAnEditIsAnother() {
