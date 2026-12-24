@@ -231,7 +231,9 @@ public final class BandNotificationListener extends NotificationListenerService 
         hold.remove(item.getKey());
         String appName = event.appName();
         SessionLog.line(this, "NOTIFY_POST pkg=" + item.getPackageName()
-                + " app=" + (appName.equals(item.getPackageName()) ? "package" : "label"));
+                + " app=" + (appName.equals(item.getPackageName()) ? "package" : "label")
+                + " locked=" + locked(this)
+                + " body=" + (event.body().isBlank() ? "none" : event.hideBody() ? "hidden" : "full"));
         relay.posted(event);
     }
 
@@ -306,21 +308,15 @@ public final class BandNotificationListener extends NotificationListenerService 
     }
 
     private NotificationRelay.Event event(StatusBarNotification item, Notification n, Ranking ranking) {
-        boolean locked = locked(this);
-        Notification visible = n;
         boolean bodyAllowed = settings.getBoolean("showBody", true);
-        if (locked && n.visibility == Notification.VISIBILITY_PRIVATE) {
-            if (n.publicVersion != null && n.publicVersion.visibility != Notification.VISIBILITY_SECRET) visible = n.publicVersion;
-            else bodyAllowed = false;
-        }
-        String title = extra(visible, Notification.EXTRA_TITLE);
-        String body = bodyAllowed ? extra(visible, Notification.EXTRA_BIG_TEXT) : "";
-        if (bodyAllowed && body.isBlank()) body = extra(visible, Notification.EXTRA_TEXT);
+        String title = extra(n, Notification.EXTRA_TITLE);
+        String body = bodyAllowed ? extra(n, Notification.EXTRA_BIG_TEXT) : "";
+        if (bodyAllowed && body.isBlank()) body = extra(n, Notification.EXTRA_TEXT);
         String appName = AppLabels.label(this, item.getPackageName());
         if (appName.isBlank()) appName = item.getPackageName();
         return new NotificationRelay.Event(item.getPackageName(), appName, item.getKey(),
-                title, body, visible != n ? title : null, visible != n ? body : null,
-                item.getPostTime(), n.visibility, locked, false, false, ranking.getImportance());
+                title, body, item.getPostTime(), n.visibility, LockedBody.hide(this),
+                false, false, ranking.getImportance());
     }
 
 
@@ -413,7 +409,7 @@ public final class BandNotificationListener extends NotificationListenerService 
     }
 
 
-    private static boolean locked(Context context) {
+    static boolean locked(Context context) {
         KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
         return keyguard == null || keyguard.isDeviceLocked();
     }

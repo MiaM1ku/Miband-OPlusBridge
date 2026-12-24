@@ -16,8 +16,10 @@ import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.XiaomiProto;
 public final class NotificationRelay {
     public interface Sender { CompletionStage<Void> send(XiaomiProto.Command command); }
     public record Event(String packageName, String appName, String key, String title, String body,
-                        String publicTitle, String publicBody, long postedAtMs, int visibility,
-                        boolean locked, boolean foreground, boolean summary, int importance) {}
+                        long postedAtMs, int visibility, boolean hideBody,
+                        boolean foreground, boolean summary, int importance) {}
+    /** {@code hidden} is the text the command leaves out, so two messages that look alike still differ. */
+    private record Message(XiaomiProto.Command command, String hidden) {}
     public static final int CAPACITY = 256;
     private final Sender sender;
     private final IntSupplier payloadLimit;
@@ -32,7 +34,7 @@ public final class NotificationRelay {
     private static final class Entry {
         final String key, packageName;
         final int id;
-        XiaomiProto.Command desired, delivered;
+        Message desired, delivered;
         boolean busy, removed;
         Entry(String key, String packageName, int id) {
             this.key = key; this.packageName = packageName; this.id = id;
@@ -87,14 +89,8 @@ public final class NotificationRelay {
             baseline.put(event.key(), oldTime);
             return;
         }
-        String title = event.title();
-        String body = showBody ? event.body() : "";
-        if (event.locked() && event.visibility() == 0) {
-            if (event.publicTitle() != null || event.publicBody() != null) {
-                title = event.publicTitle(); body = showBody ? event.publicBody() : "";
-            } else body = "";
-        }
-        title = sanitize(title); body = sanitize(body);
+        String title = sanitize(event.title());
+        String body = showBody ? sanitize(event.body()) : "";
         if (title.isBlank() && body.isBlank()) { removed(event.key()); return; }
         Entry entry = entries.get(event.key());
         if (entry == null) {
@@ -106,14 +102,16 @@ public final class NotificationRelay {
         XiaomiProto.Command command;
         try {
             command = BandNotificationCommand.fitToPayload(BandNotificationCommand.post(
-                    event.packageName(), event.appName(), event.key(), entry.id, title, body,
+                    event.packageName(), event.appName(), event.key(), entry.id, title,
+                    LockedBody.shown(body, event.hideBody()),
                     Instant.ofEpochMilli(event.postedAtMs()), ZoneId.systemDefault()), payloadLimit.getAsInt());
         } catch (IllegalArgumentException rejected) {
             failure = "NOTIFICATION_PAYLOAD_REJECTED"; return;
         }
-        if (sameContent(command, entry.desired) || (!entry.busy && sameContent(command, entry.delivered))) return;
+        Message message = new Message(command, event.hideBody() ? body : "");
+        if (sameContent(message, entry.desired) || (!entry.busy && sameContent(message, entry.delivered))) return;
         entries.put(event.key(), entry);
-        entry.desired = command; entry.removed = false;
+        entry.desired = message; entry.removed = false;
         pump(entry);
     }
 
@@ -130,33 +128,34 @@ public final class NotificationRelay {
         boolean clear = entry.removed;
         if (clear && entry.delivered == null) { entries.remove(entry.key); return; }
         if (!clear && (entry.desired == null || sameContent(entry.desired, entry.delivered))) return;
+        Message message = entry.desired;
         XiaomiProto.Command command = clear
-                ? BandNotificationCommand.dismiss(entry.packageName, entry.key, entry.id) : entry.desired;
+                ? BandNotificationCommand.dismiss(entry.packageName, entry.key, entry.id) : message.command();
         entry.busy = true;
         try {
-            sender.send(command).whenCompleteAsync((ignored, error) -> completed(entry, command, clear, error), callbacks);
-        } catch (RuntimeException error) { completed(entry, command, clear, error); }
+            sender.send(command).whenCompleteAsync((ignored, error) -> completed(entry, message, clear, error), callbacks);
+        } catch (RuntimeException error) { completed(entry, message, clear, error); }
     }
 
-    private synchronized void completed(Entry entry, XiaomiProto.Command command, boolean clear, Throwable error) {
+    private synchronized void completed(Entry entry, Message message, boolean clear, Throwable error) {
         if (entries.get(entry.key) != entry) return; // Old session or revoked settings.
         entry.busy = false;
         if (error != null) {
             failure = "NOTIFICATION_TRANSPORT_FAILED";
             if (clear) { entries.remove(entry.key); return; }
-            if (entry.desired == command) entry.desired = null;
+            if (entry.desired == message) entry.desired = null;
         } else if (clear) {
             entry.delivered = null;
             if (entry.removed) { entries.remove(entry.key); return; }
-        } else entry.delivered = command;
+        } else entry.delivered = message;
         pump(entry);
         if (!entry.busy && entry.desired == null && entry.delivered == null) entries.remove(entry.key);
     }
 
-    private static boolean sameContent(XiaomiProto.Command a, XiaomiProto.Command b) {
-        if (a == null || b == null) return false;
-        var x = a.getNotification().getNotification2().getNotification3();
-        var y = b.getNotification().getNotification2().getNotification3();
+    private static boolean sameContent(Message a, Message b) {
+        if (a == null || b == null || !a.hidden().equals(b.hidden())) return false;
+        var x = a.command().getNotification().getNotification2().getNotification3();
+        var y = b.command().getNotification().getNotification2().getNotification3();
         return x.getPackage().equals(y.getPackage()) && x.getAppName().equals(y.getAppName())
                 && x.getTitle().equals(y.getTitle()) && x.getBody().equals(y.getBody());
     }

@@ -124,7 +124,10 @@ public final class HostNotifyProvider extends ContentProvider {
                     : (removed
                             ? BandNotificationCommand.dismiss(pkg, key, id)
                             : BandNotificationCommand.post(pkg, app, key, id,
-                                    extras.getString("title", ""), extras.getString("body", ""),
+                                    extras.getString("title", ""),
+                                    io.github.miam1ku.mibandoplusbridge.notify.LockedBody.shown(
+                                            extras.getString("body", ""),
+                                            io.github.miam1ku.mibandoplusbridge.notify.LockedBody.hide(getContext())),
                                     when, ZoneId.systemDefault()));
             if (call && callDecision.action()
                     == io.github.miam1ku.mibandoplusbridge.notify.HostCallState.Action.REPLACE_WITH_CALL) {

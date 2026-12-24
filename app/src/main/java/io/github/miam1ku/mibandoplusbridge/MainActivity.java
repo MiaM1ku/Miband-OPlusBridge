@@ -36,6 +36,7 @@ import io.github.miam1ku.mibandoplusbridge.integration.CredentialProvider;
 import io.github.miam1ku.mibandoplusbridge.integration.DeviceCardProvider;
 import io.github.miam1ku.mibandoplusbridge.integration.HealthQueueProvider;
 import io.github.miam1ku.mibandoplusbridge.notify.BandNotificationListener;
+import io.github.miam1ku.mibandoplusbridge.notify.LockedBody;
 import io.github.miam1ku.mibandoplusbridge.notify.SleepMusic;
 import io.github.miam1ku.mibandoplusbridge.protocol.SppDiagnosticClient;
 import io.github.miam1ku.mibandoplusbridge.service.BandLiveService;
@@ -109,6 +110,7 @@ public final class MainActivity extends AppCompatActivity {
     private boolean rootGranted;
     private boolean probingRoot;
     private boolean sleepPauseWriting;
+    private boolean lockedBodyWriting;
     private boolean voiceBridgeWriting;
     private boolean workoutGpsWriting;
     private MaterialSwitch workoutGpsSwitch;
@@ -225,6 +227,15 @@ public final class MainActivity extends AppCompatActivity {
         workoutGpsAction = screen.outlined(gpsCard, "去授权始终定位", this::requestNextWorkoutGpsPermission);
         refreshWorkoutGpsUi();
 
+        LinearLayout lockedCard = screen.card();
+        MaterialSwitch lockedBody = screen.switchRow(lockedCard, "锁屏时隐藏通知正文",
+                "打开后，手机锁屏时手环只显示标题，正文显示为「" + LockedBody.HIDDEN + "」。");
+        lockedBody.setChecked(LockedBody.enabled(this));
+        lockedBody.setOnCheckedChangeListener((button, checked) -> {
+            if (lockedBodyWriting) return;
+            applyLockedBody(button, checked);
+        });
+
         LinearLayout sleepCard = screen.card();
         boolean sleepStateUnsupported = BandLiveService.sleepStateUnsupportedForCurrentDevice(this);
         if (sleepStateUnsupported) {
@@ -238,6 +249,14 @@ public final class MainActivity extends AppCompatActivity {
             if (sleepPauseWriting) return;
             applySleepPause(button, checked);
         });
+    }
+
+    private void applyLockedBody(android.widget.CompoundButton toggle, boolean enabled) {
+        if (LockedBody.setEnabled(this, enabled)) return;
+        lockedBodyWriting = true;
+        toggle.setChecked(!enabled);
+        lockedBodyWriting = false;
+        ownershipStatus.setText("开关状态保存中断，再拨一次即可。");
     }
 
     private void applySleepPause(android.widget.CompoundButton toggle, boolean enabled) {

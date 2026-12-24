@@ -17,7 +17,9 @@ public final class NotifyDedupe {
         if (notification.hasNotification2() && notification.getNotification2().hasNotification3()) {
             var item = notification.getNotification2().getNotification3();
             return "post\n" + item.getPackage() + "\n" + item.getKey()
-                    + "\n" + item.getTitle() + "\n" + item.getBody();
+                    + "\n" + item.getTitle() + "\n" + item.getBody()
+                    // Hidden messages all read the same. The post time tells them apart.
+                    + (LockedBody.HIDDEN.equals(item.getBody()) ? "\n" + item.getTimestamp() : "");
         }
         if (notification.hasNotificationDismiss() && notification.getNotificationDismiss().getNotificationIdCount() > 0) {
             var id = notification.getNotificationDismiss().getNotificationId(0);
