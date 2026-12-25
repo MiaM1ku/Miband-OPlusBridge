@@ -51,6 +51,7 @@ public final class MyDevicesHook {
         }
         hookDetailJump(context);
         hookIconPackage(hostLoader);
+        hookCardCapability(hostLoader);
         hookPlaceholderIcon(context, hostLoader);
         hookCardIcon(context, hostLoader);
         hookCardPicture(context, hostLoader);
@@ -274,6 +275,95 @@ public final class MyDevicesHook {
             }
         });
         HookRuntime.log("ICON_PACKAGE_HOOK " + found.getName());
+    }
+
+    /**
+     * MyDevices 17.25.30 asks a per-package card plugin to open the detail page. The bridge package has no plugin,
+     * so the lookup returns null and a tap on the band's card does nothing. Health ships the wristband plugin, and
+     * the page it opens still goes through {@link #hookDetailJump}. Older builds have no such lookup.
+     */
+    private static void hookCardCapability(ClassLoader loader) {
+        Class<?> provider;
+        try {
+            provider = Class.forName("com.oplus.mydevices.domain.ports.plugin.ICardCapabilityProvider", false, loader);
+        } catch (ClassNotFoundException absent) {
+            return;
+        }
+        int hooked = 0;
+        Method shared = null;
+        for (String name : new String[] {
+                "com.oplus.mydevices.quickapp.action.QuickAppCardAction$a",
+                "com.oplus.mydevices.quickapp.action.QuickAppCardAction$Companion",
+                "com.oplus.mydevices.remotecards.utils.CardsUtils"}) {
+            Class<?> type;
+            try {
+                type = Class.forName(name, false, loader);
+            } catch (ClassNotFoundException absent) {
+                continue;
+            }
+            for (Method method : cardLookups(type, provider)) {
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        healthPlugin(param.args);
+                    }
+                });
+                if (Modifier.isStatic(method.getModifiers())) shared = method;
+                hooked++;
+            }
+        }
+        if (shared != null) hooked += hookDeviceLookup(loader, provider, shared);
+        HookRuntime.log(hooked == 0 ? "CARD_CAPABILITY_HOOK_UNAVAILABLE" : "CARD_CAPABILITY_HOOK " + hooked);
+    }
+
+    /** The control-center card looks the plugin up by device. For this band it retries with Health's package. */
+    private static int hookDeviceLookup(ClassLoader loader, Class<?> provider, Method shared) {
+        int hooked = 0;
+        for (String name : new String[] {
+                "com.oplus.mydevices.remotecards.data.RemoteCardsAction$a",
+                "com.oplus.mydevices.remotecards.data.RemoteCardsAction$Companion"}) {
+            Class<?> type;
+            try {
+                type = Class.forName(name, false, loader);
+            } catch (ClassNotFoundException absent) {
+                continue;
+            }
+            for (Method method : type.getDeclaredMethods()) {
+                if (method.getReturnType() != provider || method.getParameterCount() != 1) continue;
+                shared.setAccessible(true);
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.hasThrowable() || param.getResult() != null || !ourBand(param.args[0])) return;
+                        try {
+                            Object deviceType = XposedHelpers.callMethod(param.args[0], "getDeviceType");
+                            Object typeName = XposedHelpers.callMethod(deviceType, "getTypeName");
+                            param.setResult(shared.invoke(null, typeName, NativePanel.HEALTH));
+                        } catch (Throwable failure) {
+                            HookRuntime.log("CARD_CAPABILITY_LOOKUP_FAILED " + failure.getClass().getSimpleName());
+                        }
+                    }
+                });
+                hooked++;
+            }
+        }
+        return hooked;
+    }
+
+    /** The lookups take the device type and the package, both strings. Their names are shrunk; the return type is not. */
+    static List<Method> cardLookups(Class<?> type, Class<?> provider) {
+        List<Method> found = new ArrayList<>();
+        for (Method method : type.getDeclaredMethods()) {
+            Class<?>[] params = method.getParameterTypes();
+            if (method.getReturnType() == provider && params.length == 2
+                    && params[0] == String.class && params[1] == String.class) found.add(method);
+        }
+        return found;
+    }
+
+    /** Points a lookup for the bridge package at Health's plugin. Every other package stays as it is. */
+    static void healthPlugin(Object[] args) {
+        for (int i = 0; i < args.length; i++) {
+            if (PACKAGE.equals(args[i])) args[i] = NativePanel.HEALTH;
+        }
     }
 
     private static boolean ourBand(Object device) {
