@@ -22,12 +22,8 @@ import io.github.miam1ku.mibandoplusbridge.protocol.BandMusicCommand;
 public final class OHealthMusicHook {
     private static final String PRESENTER =
             "com.heytap.health.watch.music.control.SendInfoPresenter$Companion";
-    private static final String PRESENTER_6117 = "com.heytap.health.watch.music.control.z";
     private static final String MANAGER = "com.heytap.health.watch.music.control.MusicControlManager";
-    private static final String MANAGER_6117 = "com.heytap.health.watch.music.control.r";
     private static final String SERVICE = "com.heytap.health.watch.music.control.MusicService";
-    private static final String SERVICE_6117 = "com.heytap.health.watch.music.control.w";
-    private static final String HANDLER_6117 = "ay1.d";
     private static Context app;
     private static volatile boolean renamedBuild;
     private static int lastState = Integer.MIN_VALUE;
@@ -44,13 +40,14 @@ public final class OHealthMusicHook {
         if (process == null || !process.startsWith("com.heytap.health")) return;
         app = context.getApplicationContext() == null ? context : context.getApplicationContext();
         trace("MUSIC_HOOK process=" + process);
+        HostNames names = HostNames.of(loader);
         Class<?> presenter = null;
         boolean renamed = false;
         try {
             presenter = XposedHelpers.findClass(PRESENTER, loader);
         } catch (Throwable missing) {
             try {
-                presenter = XposedHelpers.findClass(PRESENTER_6117, loader);
+                presenter = XposedHelpers.findClass(names.musicPresenter, loader);
                 renamed = true;
             } catch (Throwable failure) {
                 HookRuntime.log("MUSIC native unavailable");
@@ -72,12 +69,12 @@ public final class OHealthMusicHook {
             XposedBridge.hookAllMethods(presenter, "sendMusicCloseInfo", mirror);
             XposedBridge.hookAllMethods(presenter, "responseTotalInfo", mirror);
         } else {
-            XposedBridge.hookAllMethods(presenter, "i", new XC_MethodHook() {
+            XposedBridge.hookAllMethods(presenter, names.musicClose, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     mirror("sendMusicCloseInfo", param.args);
                 }
             });
-            XposedBridge.hookAllMethods(presenter, "g", new XC_MethodHook() {
+            XposedBridge.hookAllMethods(presenter, names.musicTotal, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     mirror("responseTotalInfo", param.args);
                 }
@@ -92,21 +89,22 @@ public final class OHealthMusicHook {
             }
         }, new IntentFilter(NativeMusic.ACTION), FindPhone.PERMISSION, null, Context.RECEIVER_EXPORTED);
         try {
-            Class<?> service = XposedHelpers.findClass(renamed ? SERVICE_6117 : SERVICE, loader);
-            XposedBridge.hookAllMethods(service, renamed ? "c" : "handleNoControllers", new XC_MethodHook() {
+            Class<?> service = XposedHelpers.findClass(renamed ? names.musicService : SERVICE, loader);
+            XposedBridge.hookAllMethods(service, renamed ? names.musicNoControllers : "handleNoControllers", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     publish(false, 0, Math.max(0, lastVolume), "", "", 0, 0);
                 }
             });
             if (renamed) {
-                // 6.11.7 inlined sendTotalInfo/sendPlayState/sendPlayInfo/sendVolumeInfo into w.g() and ay1.d.a(Message).
-                XposedBridge.hookAllMethods(service, "g", new XC_MethodHook() {
+                // Shrunk builds inlined sendTotalInfo/sendPlayState/sendPlayInfo/sendVolumeInfo into the service
+                // and its message handler.
+                XposedBridge.hookAllMethods(service, names.musicSendTotal, new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
                         mirrorServiceState(param.thisObject, true, false);
                     }
                 });
-                Class<?> handlerClass = XposedHelpers.findClass(HANDLER_6117, loader);
-                java.lang.reflect.Method dispatch = handlerClass.getDeclaredMethod("a", android.os.Message.class);
+                Class<?> handlerClass = XposedHelpers.findClass(names.musicHandler, loader);
+                java.lang.reflect.Method dispatch = handlerClass.getDeclaredMethod(names.musicHandle, android.os.Message.class);
                 dispatch.setAccessible(true);
                 XposedBridge.hookMethod(dispatch, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
@@ -121,7 +119,7 @@ public final class OHealthMusicHook {
             }
             // The manager's static block is what registers the media-session listener.
             // Nothing else loads it until an OPPO watch message arrives.
-            XposedHelpers.getStaticObjectField(XposedHelpers.findClass(renamed ? MANAGER_6117 : MANAGER, loader), "INSTANCE");
+            XposedHelpers.getStaticObjectField(XposedHelpers.findClass(renamed ? names.musicManager : MANAGER, loader), "INSTANCE");
         } catch (Throwable failure) {
             HookRuntime.log("MUSIC native unavailable");
             trace("MUSIC_HOOK manager-missing " + failure.getClass().getSimpleName());
@@ -253,7 +251,8 @@ public final class OHealthMusicHook {
                 int current = audio == null ? 0 : BandMusicCommand.percent(
                         audio.getStreamVolume(AudioManager.STREAM_MUSIC),
                         audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
-                XposedHelpers.callMethod(listener, renamedBuild ? "j" : "adjustVolume",
+                XposedHelpers.callMethod(listener,
+                        renamedBuild ? HostNames.of(loader).musicAdjustVolume : "adjustVolume",
                         requestedPercent > current ? 1 : -1);
             } else {
                 int code = switch (key) {
@@ -267,7 +266,7 @@ public final class OHealthMusicHook {
                 if (!renamedBuild) {
                     XposedHelpers.callMethod(listener, "dispatchMediaKeyEvent", code);
                 } else {
-                    XposedHelpers.callMethod(listener, "k");
+                    XposedHelpers.callMethod(listener, HostNames.of(loader).musicRegister);
                     Object service = XposedHelpers.getObjectField(listener, "b");
                     if (service == null) return;
                     android.os.Handler handler = (android.os.Handler) XposedHelpers.getObjectField(service, "c");
@@ -283,7 +282,8 @@ public final class OHealthMusicHook {
 
     private static Object listener(ClassLoader loader) {
         try {
-            Class<?> manager = XposedHelpers.findClass(renamedBuild ? MANAGER_6117 : MANAGER, loader);
+            Class<?> manager = XposedHelpers.findClass(
+                    renamedBuild ? HostNames.of(loader).musicManager : MANAGER, loader);
             return XposedHelpers.getStaticObjectField(manager, renamedBuild ? "i" : "mListener");
         } catch (Throwable failure) {
             return null;

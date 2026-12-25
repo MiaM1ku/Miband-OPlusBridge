@@ -44,9 +44,7 @@ public final class OHealthSleepHook {
     private static final String CARD = "com.heytap.health.main.card.SleepCard";
     private static final String PAGE = "com.heytap.health.sleep.day.view.SleepDayViewPage2";
     private static final String DAY_CARD = "com.heytap.health.sleep.day.card.SleepDayViewPageCard";
-    private static final String DAY_CARD_6117 = "j60.a0";
     private static final String LOAD = "com.heytap.health.sleep.day.util.SleepDataLoadUtils";
-    private static final String LOAD_6117 = "l60.c";
     private static final String HISTORY = "com.heytap.health.sleep.SleepHistoryActivity";
     private static final String[] COLUMNS = {"recordId", "revision", "record"};
     private static final Map<Object, Surface> HOMES = new WeakHashMap<>();
@@ -98,14 +96,14 @@ public final class OHealthSleepHook {
         main = HookRuntime.main();
         dateUtils = singletonOrNull("com.heytap.health.healthbase.util.HealthDateUtils", "INSTANCE");
         if (dateUtils == null) {
-            dateUtils = singletonOrNull("com.heytap.health.healthbase.util.e", "INSTANCE");
+            dateUtils = singletonOrNull(HostNames.of(loader).dateUtils, "INSTANCE");
             dateUtilsRenamed = dateUtils != null;
         }
         manager = singletonOrNull("com.heytap.health.devicemanager.client.DMHeytap", "managerApi");
-        if (manager == null) manager = singletonOrNull("et.n", "managerApi");
+        if (manager == null) manager = singletonOrNull(HostNames.of(loader).deviceManager, "managerApi");
         allRole = singletonOrNull(
                 "com.heytap.health.devicemanager.client.role.DeviceBasegetRole$All", "INSTANCE");
-        if (allRole == null) allRole = singletonOrNull("nt.a", "INSTANCE");
+        if (allRole == null) allRole = singletonOrNull(HostNames.of(loader).allRole, "INSTANCE");
         accountCompanion = accountOwner(hostLoader);
         HandlerThread thread = HookRuntime.thread("OplusBandSleepRead");
         worker = new Handler(thread.getLooper());
@@ -323,17 +321,17 @@ public final class OHealthSleepHook {
 
     private static long sleepStart(long time) {
         return ((Number) (dateUtilsRenamed
-                ? XposedHelpers.callStaticMethod(dateUtils.getClass(), "m", time)
+                ? XposedHelpers.callStaticMethod(dateUtils.getClass(), HostNames.of(loader).sleepStart, time)
                 : XposedHelpers.callMethod(dateUtils, "getSleepStartTime", time))).longValue();
     }
     private static long sleepEnd(long time) {
         return ((Number) (dateUtilsRenamed
-                ? XposedHelpers.callStaticMethod(dateUtils.getClass(), "l", time)
+                ? XposedHelpers.callStaticMethod(dateUtils.getClass(), HostNames.of(loader).sleepEnd, time)
                 : XposedHelpers.callMethod(dateUtils, "getSleepEndTime", time))).longValue();
     }
     private static long dayStart(long time) {
         return ((Number) (dateUtilsRenamed
-                ? XposedHelpers.callStaticMethod(dateUtils.getClass(), "c", time)
+                ? XposedHelpers.callStaticMethod(dateUtils.getClass(), HostNames.of(loader).dayStart, time)
                 : XposedHelpers.callMethod(dateUtils, "getCurDayMinTime", time))).longValue();
     }
 
@@ -434,12 +432,13 @@ public final class OHealthSleepHook {
     }
 
     private static void hookNavigation() throws Exception {
+        HostNames names = HostNames.of(loader);
         Class<?> loadClass;
         boolean renamed = false;
         try {
             loadClass = Class.forName(LOAD, false, loader);
         } catch (ClassNotFoundException missing) {
-            loadClass = Class.forName(LOAD_6117, false, loader);
+            loadClass = Class.forName(names.sleepLoad, false, loader);
             renamed = true;
         }
         navigationRenamed = renamed;
@@ -470,15 +469,15 @@ public final class OHealthSleepHook {
                 }
             }
         });
-        Class<?> dayCardClass = Class.forName(isRenamed ? DAY_CARD_6117 : DAY_CARD, false, loader);
+        Class<?> dayCardClass = Class.forName(isRenamed ? names.sleepDayCard : DAY_CARD, false, loader);
         XposedBridge.hookAllMethods(dayCardClass, isRenamed ? "n" : "refreshCardView", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam p) {
                 if (p.args.length != 1 || !(p.args[0] instanceof Long)) return;
                 Object fragment = field(p.thisObject, isRenamed ? "w" : "fragment");
-                Object load = XposedHelpers.callMethod(fragment, isRenamed ? "f0" : "getSleepDataLoadUtils");
+                Object load = XposedHelpers.callMethod(fragment, isRenamed ? names.sleepDayFragmentLoad : "getSleepDataLoadUtils");
                 Navigation navigation = NAVIGATION.get(load);
                 if (navigation != null) navigation.selectedDate = ((Number) field(p.thisObject,
-                        isRenamed ? "N" : "lastRefreshTimestamp")).longValue();
+                        isRenamed ? names.sleepDayLastRefresh : "lastRefreshTimestamp")).longValue();
             }
         });
         if (!isRenamed) {

@@ -16,14 +16,9 @@ import io.github.miam1ku.mibandoplusbridge.notify.FindPhone;
 public final class OHealthFindPhoneHook {
     private static final String HANDLER =
             "com.heytap.health.watch.commonsync.messagehandler.FindPhoneHandler";
-    private static final String HANDLER_6117 =
-            "com.heytap.health.watch.commonsync.messagehandler.g";
     private static final String UTIL = "com.heytap.health.watch.commonsync.util.FindPhoneUtil";
-    private static final String UTIL_6117 = "ne0.d";
     private static final String FIND_ROW =
             "com.heytap.health.device.tab.itemview.wearable.MenuFindDeviceItem";
-    private static final String FIND_ROW_6117 =
-            "com.heytap.health.device.tab.itemview.wearable.f0";
     private static boolean findingWatch;
 
     private OHealthFindPhoneHook() {}
@@ -65,7 +60,8 @@ public final class OHealthFindPhoneHook {
             XposedHelpers.findAndHookMethod(FIND_ROW, loader, "itemClick", click);
         } catch (Throwable renamed) {
             try {
-                XposedHelpers.findAndHookMethod(FIND_ROW_6117, loader, "J", click);
+                HostNames names = HostNames.of(loader);
+                XposedHelpers.findAndHookMethod(names.findRow, loader, names.rowClick, click);
             } catch (Throwable failure) {
                 HookRuntime.log("FIND_WATCH native unavailable");
             }
@@ -79,8 +75,9 @@ public final class OHealthFindPhoneHook {
             return;
         } catch (Throwable renamed) { }
         try {
-            Class<?> handler = XposedHelpers.findClass(HANDLER_6117, loader);
-            java.lang.reflect.Method ring = handler.getDeclaredMethod("a", String.class);
+            HostNames names = HostNames.of(loader);
+            Class<?> handler = XposedHelpers.findClass(names.ringHandler, loader);
+            java.lang.reflect.Method ring = handler.getDeclaredMethod(names.ringPlay, String.class);
             ring.setAccessible(true);
             ring.invoke(null, (Object) null);
         } catch (Throwable failure) {
@@ -97,9 +94,10 @@ public final class OHealthFindPhoneHook {
             return;
         } catch (Throwable renamed) { }
         try {
-            Class<?> util = XposedHelpers.findClass(UTIL_6117, loader);
+            HostNames names = HostNames.of(loader);
+            Class<?> util = XposedHelpers.findClass(names.ringUtil, loader);
             Object instance = XposedHelpers.getStaticObjectField(util, "INSTANCE");
-            XposedHelpers.callMethod(instance, "d");
+            XposedHelpers.callMethod(instance, names.ringStop);
         } catch (Throwable failure) {
             HookRuntime.log("FIND_PHONE native unavailable");
         }

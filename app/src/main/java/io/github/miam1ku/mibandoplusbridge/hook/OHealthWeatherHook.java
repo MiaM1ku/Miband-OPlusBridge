@@ -42,8 +42,8 @@ public final class OHealthWeatherHook {
                     String.class, consumerType, consumerType);
             source = cloud.getField("INSTANCE").get(null);
         } catch (ClassNotFoundException renamed) {
-            Class<?> cloud = Class.forName("com.heytap.weather.service.h", false, loader);
-            fetchMethod = cloud.getDeclaredMethod("f", String.class, String.class,
+            Class<?> cloud = Class.forName(HostNames.of(loader).weatherCloud, false, loader);
+            fetchMethod = cloud.getDeclaredMethod(HostNames.of(loader).weatherFetch, String.class, String.class,
                     String.class, consumerType, consumerType);
             source = java.lang.reflect.Modifier.isStatic(fetchMethod.getModifiers())
                     ? null : cloud.getField("INSTANCE").get(null);
