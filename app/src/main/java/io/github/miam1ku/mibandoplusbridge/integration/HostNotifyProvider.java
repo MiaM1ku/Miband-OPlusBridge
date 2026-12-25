@@ -40,6 +40,8 @@ public final class HostNotifyProvider extends ContentProvider {
         }
         long identity = Binder.clearCallingIdentity();
         try {
+            // The caller's wake lock is its own; this process still has the coalescing timer and the send ahead.
+            io.github.miam1ku.mibandoplusbridge.notify.NotifyWake.hold(getContext());
             boolean removed = extras.getBoolean("removed", false);
             String pkg = extras.getString("pkg", "");
             String key = extras.getString("key", "");

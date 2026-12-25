@@ -2383,7 +2383,51 @@ public final class OHealthDeviceHook {
     }
 
 
+    /**
+     * A post reaches the band through two threads here, the bridge process and its coalescing timer. With the
+     * screen off the CPU can suspend between those steps, and timers stop with it. The listener's binder entry
+     * is the first code of this process that runs, so the wake lock starts there and covers the hand-over.
+     * Health's own service callback is the fallback. A frozen Health is a different, longer wait that no wake
+     * lock can shorten; the bridge's RootFreezeGuard handles it.
+     */
+    private static void holdWakeForPosts(ClassLoader loader) {
+        XC_MethodHook hold = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                if (!registeredBand()) return;
+                postArrivedAt = System.currentTimeMillis();
+                io.github.miam1ku.mibandoplusbridge.notify.NotifyWake.hold(hostContext);
+            }
+        };
+        int hooked = 0;
+        for (String name : new String[] {
+                "android.service.notification.NotificationListenerService$NotificationListenerWrapper",
+                "com.heytap.health.watch.commonnotification.HeytapNotificationListenerService"}) {
+            try {
+                for (Method method : Class.forName(name, false, loader).getDeclaredMethods()) {
+                    if (!method.getName().startsWith("onNotificationPosted")
+                            || Modifier.isAbstract(method.getModifiers())) continue;
+                    XposedBridge.hookMethod(method, hold);
+                    hooked++;
+                }
+            } catch (Throwable failure) {
+                HookRuntime.log("OHEALTH_NOTIFY_WAKE_PARTIAL " + failure.getClass().getSimpleName());
+            }
+            if (hooked > 0) break;
+        }
+        HookRuntime.log(hooked == 0 ? "OHEALTH_NOTIFY_WAKE_UNAVAILABLE" : "OHEALTH_NOTIFY_WAKE_INSTALLED " + hooked);
+    }
+
+    private static volatile long postArrivedAt;
+
+    /** Milliseconds from the system's post to this process, and to the end of the bridge call. */
+    static String lag(long postedAt, long arrivedAt, long doneAt) {
+        if (postedAt <= 0 || doneAt < postedAt) return "unknown";
+        String arrived = arrivedAt >= postedAt && arrivedAt <= doneAt ? Long.toString(arrivedAt - postedAt) : "?";
+        return arrived + "/" + (doneAt - postedAt);
+    }
+
     private static void installHostNotifications(ClassLoader loader, boolean hookToast) {
+        holdWakeForPosts(loader);
         try {
             Class<?> bean = XposedHelpers.findClass(
                     "com.heytap.health.watch.notification.HealthNotificationBean", loader);
@@ -2600,7 +2644,8 @@ public final class OHealthDeviceHook {
                     io.github.miam1ku.mibandoplusbridge.integration.HostNotifyProvider.URI, "forward", null, extras);
             String status = result == null ? "NULL" : result.getString("status", "");
             HookRuntime.log("OHEALTH_NOTIFICATION_FORWARD removed=" + removed
-                    + " call=" + call + " pkg=" + pkg + " status=" + status);
+                    + " call=" + call + " pkg=" + pkg + " status=" + status
+                    + (removed ? "" : " lagMs=" + lag(when, postArrivedAt, System.currentTimeMillis())));
         } catch (Throwable failure) {
             HookRuntime.log("OHEALTH_NOTIFICATION_FORWARD_FAILED "
                     + failure.getClass().getSimpleName());

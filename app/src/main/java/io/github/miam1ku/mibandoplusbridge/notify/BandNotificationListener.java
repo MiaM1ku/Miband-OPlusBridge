@@ -234,6 +234,7 @@ public final class BandNotificationListener extends NotificationListenerService 
                 + " app=" + (appName.equals(item.getPackageName()) ? "package" : "label")
                 + " locked=" + locked(this)
                 + " body=" + (event.hideText() ? "hidden" : event.body().isBlank() ? "none" : "full"));
+        NotifyWake.hold(this);
         relay.posted(event);
     }
 
