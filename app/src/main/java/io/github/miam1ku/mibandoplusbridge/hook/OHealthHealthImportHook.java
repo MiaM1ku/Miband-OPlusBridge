@@ -226,7 +226,7 @@ public final class OHealthHealthImportHook {
                 {api, "insertSportHealthData", "com.heytap.databaseengine.option.DataInsertOption"},
                 {api, "deleteSportHealthData", host.deleteClass}}) {
             try {
-                XposedHelpers.findAndHookMethod((String) site[0], host.loader, (String) site[1], (Class<?>) site[2], watch);
+                XposedHelpers.findAndHookMethod((String) site[0], host.loader, (String) site[1], site[2], watch);
             } catch (Throwable failure) {
                 HookRuntime.log("OHEALTH_ACCOUNT_WATCH_UNAVAILABLE " + site[1]
                         + " " + failure.getClass().getSimpleName());

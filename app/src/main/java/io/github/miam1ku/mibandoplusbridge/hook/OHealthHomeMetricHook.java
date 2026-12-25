@@ -20,10 +20,9 @@ import java.util.WeakHashMap;
 public final class OHealthHomeMetricHook {
     private static final String HOST = "com.heytap.health";
     private static final String BASE = "com.heytap.health.main.card.common.HealthBaseCard";
-    private static final String BASE_6117 = "mz.c";
     private static final String CARD_PREFIX = "com.heytap.health.main.card.";
     private static final WeakHashMap<Object, Boolean> CARDS = new WeakHashMap<>();
-    private static volatile boolean renamedBuild;
+    private static volatile HostNames renamedNames;
     private static boolean installed;
     private static Handler main;
     private static boolean reloadPosted;
@@ -56,15 +55,16 @@ public final class OHealthHomeMetricHook {
             base = Class.forName(BASE, false, loader);
         } catch (Throwable missing) {
             try {
-                base = Class.forName(BASE_6117, false, loader);
+                base = Class.forName(HostNames.of(loader).cardBase, false, loader);
                 renamed = true;
             } catch (Throwable failure) {
                 HookRuntime.log("OHEALTH_HOME_RELOAD_HOOK_FAIL");
                 return;
             }
         }
-        renamedBuild = renamed;
-        hookBind(base, renamed);
+        HostNames names = renamed ? HostNames.of(loader) : null;
+        renamedNames = names;
+        hookBind(base, names);
         ApplicationInfo info = supplied.getApplicationInfo();
         List<String> apks = new ArrayList<>();
         if (info.sourceDir != null) apks.add(info.sourceDir);
@@ -84,7 +84,7 @@ public final class OHealthHomeMetricHook {
                     }
                     if (type != base && base.isAssignableFrom(type)
                             && !Modifier.isAbstract(type.getModifiers())) {
-                        hookBind(type, renamed);
+                        hookBind(type, names);
                     }
                 }
             } catch (Throwable failure) {
@@ -110,8 +110,9 @@ public final class OHealthHomeMetricHook {
             reloadPosted = false;
             cards = new ArrayList<>(CARDS.keySet());
         }
-        String primary = renamedBuild ? "o" : "refresh";
-        String secondary = renamedBuild ? "r" : "refreshViewIfNeed";
+        HostNames names = renamedNames;
+        String primary = names != null ? names.cardRefresh : "refresh";
+        String secondary = names != null ? names.cardRefreshView : "refreshViewIfNeed";
         for (Object card : cards) {
             if (card == null) continue;
             Class<?> type = card.getClass();
@@ -131,11 +132,11 @@ public final class OHealthHomeMetricHook {
         }
     }
 
-    private static void hookBind(Class<?> type, boolean renamed) {
-        String bindName = renamed ? "k" : "onCommonBindViewHolder";
+    private static void hookBind(Class<?> type, HostNames names) {
+        String bindName = names != null ? names.cardBind : "onCommonBindViewHolder";
         for (Method method : type.getDeclaredMethods()) {
             if (!method.getName().equals(bindName)) continue;
-            if (renamed) {
+            if (names != null) {
                 Class<?>[] params = method.getParameterTypes();
                 if (params.length != 3 || params[1] != int.class
                         || !Context.class.isAssignableFrom(params[2])) continue;

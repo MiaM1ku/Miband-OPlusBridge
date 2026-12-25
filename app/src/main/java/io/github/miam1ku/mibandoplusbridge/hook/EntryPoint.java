@@ -243,7 +243,7 @@ public final class EntryPoint extends XposedModule {
         boolean main = isMainHealthProcess(process);
         boolean transport = isTransportHealthProcess(process);
         boolean sportDaemon = isSportDaemonProcess(process);
-        probe("OHEALTH_HOOKS_BEGIN process=" + process);
+        probe("OHEALTH_HOOKS_BEGIN process=" + process + " build=" + HostNames.of(loader).build);
         int ok = 0;
         int fail = 0;
         if (main) {
@@ -394,8 +394,9 @@ public final class EntryPoint extends XposedModule {
                         param.setResult(0);
                     }
                 };
-        // 6.11.7 moved the shared store implementation to store.j and renamed delete to a().
-        if (hookSleepDelete(loader, "com.heytap.databaseengineservice.store.j", "a", drop)) return;
+        // Shrunk builds renamed both the shared store implementation and its delete method.
+        HostNames names = HostNames.of(loader);
+        if (hookSleepDelete(loader, names.dataStore, names.dataStoreDelete, drop)) return;
         hookSleepDelete(loader, "com.heytap.databaseengineservice.store.SportDataStore", "delete", drop);
     }
 
@@ -411,7 +412,7 @@ public final class EntryPoint extends XposedModule {
         }
     }
 
-    /** 6.11.7 renamed {@code AppDatabase.getInstance} to {@code G}. */
+    /** Shrunk builds renamed {@code AppDatabase.getInstance} to {@code G}. */
     private static Object appDatabase(Class<?> dbClass, Context context) throws Exception {
         try {
             return dbClass.getMethod("getInstance", Context.class).invoke(null, context);
@@ -452,7 +453,7 @@ public final class EntryPoint extends XposedModule {
     }
 
     /**
-     * {@code SportDataStore.syncDownload} ({@code store.j.i} on 6.11.7) fires a cloud range-pull job
+     * {@code SportDataStore.syncDownload} (a static {@code i} on shrunk builds) fires a cloud range-pull job
      * on every {@code readSportHealthData} call. Skip that cloud pull for our own local dedup/verify reads.
      */
     private static void installLocalReadCloudSkip(ClassLoader loader) {
@@ -460,7 +461,7 @@ public final class EntryPoint extends XposedModule {
             Class<?> optionClass = Class.forName("com.heytap.databaseengine.option.DataReadOption", false, loader);
             java.lang.reflect.Method getTag = optionClass.getMethod("getWeightUserTagId");
             for (String storeName : new String[] {
-                    "com.heytap.databaseengineservice.store.j",
+                    HostNames.of(loader).dataStore,
                     "com.heytap.databaseengineservice.store.SportDataStore"}) {
                 Class<?> storeClass;
                 try {

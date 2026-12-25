@@ -478,19 +478,20 @@ final class OHealthStepAggregateHook {
         final ClassLoader loader;
         NativeAccess(ClassLoader loader) throws Exception {
             this.loader = loader;
+            HostNames names = HostNames.of(loader);
             Class<?> factoryClass;
             boolean renamed = false;
             try {
                 factoryClass = Class.forName("com.heytap.databaseengineservice.store.SportHealthStatFactory", false, loader);
             } catch (ClassNotFoundException missing) {
-                factoryClass = Class.forName("com.heytap.databaseengineservice.store.l", false, loader);
+                factoryClass = Class.forName(names.statFactory, false, loader);
                 renamed = true;
             }
             factory = factoryClass;
             Class<?> process = Class.forName("com.heytap.databaseengineservice.store.stat.SportDataStatProcess", false, loader);
             Class<?> entity = Class.forName("com.heytap.databaseengineservice.db.table.DBSportDataStat", false, loader);
             Class<?> daoType = firstClass(loader,
-                    "com.heytap.databaseengineservice.db.dao.SportDataStatDao", "lb.o1");
+                    "com.heytap.databaseengineservice.db.dao.SportDataStatDao", names.statDao);
             Class<?> room = Class.forName("androidx.room.RoomDatabase", false, loader);
             map = findField(factory, renamed ? "a" : "map");
             db = findField(process, "db");
@@ -498,12 +499,12 @@ final class OHealthStepAggregateHook {
             Class<?> appDb = Class.forName("com.heytap.databaseengineservice.db.AppDatabase", false, loader);
             sharedDb = findField(appDb, "INSTANCE", "f");
             Class<?> delegate = firstClass(loader,
-                    "com.heytap.databaseengineservice.depend.BusinessDelegate", "kd.a");
+                    "com.heytap.databaseengineservice.depend.BusinessDelegate", names.businessDelegate);
             common = findField(delegate, "common");
             Class<?> commonType = firstClass(loader,
-                    "com.heytap.databaseengineservice.depend.ICommon", "kd.c");
+                    "com.heytap.databaseengineservice.depend.ICommon", names.commonDelegate);
             applicationContext = commonType.getMethod("getApplicationContext");
-            createStat = factory.getMethod(renamed ? "b" : "getStat", int.class);
+            createStat = factory.getMethod(renamed ? names.statGet : "getStat", int.class);
             isOpen = room.getMethod("isOpen");
             merge = process.getDeclaredMethod("processOldStat", entity, boolean.class, entity);
             merge.setAccessible(true);
@@ -513,7 +514,7 @@ final class OHealthStepAggregateHook {
             try {
                 resolvedQuery = daoType.getMethod("query", String.class, int.class, int.class);
             } catch (NoSuchMethodException moved) {
-                resolvedQuery = daoType.getMethod("i", int.class, int.class, String.class);
+                resolvedQuery = daoType.getMethod(names.statDaoQuery, int.class, int.class, String.class);
                 dateFirst = true;
             }
             queryDays = resolvedQuery;
@@ -560,8 +561,9 @@ final class OHealthStepAggregateHook {
                 return;
             } catch (Exception renamed) { }
             try {
-                Class.forName("kl1.i", false, loader)
-                        .getMethod("m", Context.class, int.class, String.class)
+                HostNames names = HostNames.of(loader);
+                Class.forName(names.refreshBroadcast, false, loader)
+                        .getMethod(names.refreshBroadcastSend, Context.class, int.class, String.class)
                         .invoke(null, context, 1, account);
             } catch (Exception unavailable) { HookRuntime.log("OHEALTH_STEP_AUDIT_REFRESH_PENDING"); }
         }

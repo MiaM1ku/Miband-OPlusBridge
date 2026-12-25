@@ -22,14 +22,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class OHealthNotificationAccessHook {
     private static final String UTIL = "com.heytap.health.watch.notification.NotificationListenerUtil";
     private static final String COMPANION = UTIL + "$Companion";
-    private static final String UTIL_6117 = "com.heytap.health.watch.notification.w0";
     private static final String REGISTER_CENTER =
             "com.heytap.health.watch.notification.HealthNotificationRegisterCenter";
-    private static final String REGISTER_CENTER_6117 = "com.heytap.health.watch.notification.d0";
     private static final String MENU_ITEM =
             "com.heytap.health.device.tab.itemview.wearable.MenuNotificationItem";
-    private static final String MENU_ITEM_6117 =
-            "com.heytap.health.device.tab.itemview.wearable.l0";
     private static final String LISTENER =
             "com.heytap.health.watch.commonnotification.HeytapNotificationListenerService";
     private static final String COMPONENT = "com.heytap.health/" + LISTENER;
@@ -83,10 +79,11 @@ public final class OHealthNotificationAccessHook {
             XposedBridge.hookAllMethods(util, "stopNotificationService", keep(true));
             return;
         } catch (ClassNotFoundException renamed) { }
-        Class<?> util = Class.forName(UTIL_6117, false, loader);
-        XposedHelpers.findAndHookMethod(util, "b", Context.class, grant);
-        XposedHelpers.findAndHookMethod(util, "f", Context.class, keep(false));
-        XposedHelpers.findAndHookMethod(util, "g", Context.class, keep(true));
+        HostNames names = HostNames.of(loader);
+        Class<?> util = Class.forName(names.listenerUtil, false, loader);
+        XposedHelpers.findAndHookMethod(util, names.listenerEnabled, Context.class, grant);
+        XposedHelpers.findAndHookMethod(util, names.listenerRun, Context.class, keep(false));
+        XposedHelpers.findAndHookMethod(util, names.listenerStop, Context.class, keep(true));
     }
 
     private static void hookMenuRow(ClassLoader loader) {
@@ -103,11 +100,12 @@ public final class OHealthNotificationAccessHook {
             return;
         } catch (Throwable renamed) { }
         try {
-            Class<?> item = Class.forName(MENU_ITEM_6117, false, loader);
-            XposedBridge.hookAllMethods(item, "j", new XC_MethodHook() {
+            HostNames names = HostNames.of(loader);
+            Class<?> item = Class.forName(names.notificationRow, false, loader);
+            XposedBridge.hookAllMethods(item, names.rowBind, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        Object label = XposedHelpers.callMethod(param.thisObject, "H");
+                        Object label = XposedHelpers.callMethod(param.thisObject, names.rowRightLabel);
                         XposedHelpers.callMethod(label, "setText", "");
                     } catch (Throwable ignored) { }
                 }
@@ -131,8 +129,9 @@ public final class OHealthNotificationAccessHook {
             return XposedHelpers.getStaticObjectField(center, "mListenerService");
         } catch (Throwable renamed) { }
         try {
-            Class<?> center = Class.forName(REGISTER_CENTER_6117, false, loader);
-            return XposedHelpers.getStaticObjectField(center, "c");
+            HostNames names = HostNames.of(loader);
+            Class<?> center = Class.forName(names.registerCenter, false, loader);
+            return XposedHelpers.getStaticObjectField(center, names.centerService);
         } catch (Throwable ignored) {
             return null;
         }

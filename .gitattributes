@@ -1,0 +1,2 @@
+# LSPosed reads these files line by line; keep LF on Windows checkouts too.
+app/src/main/resources/META-INF/xposed/* text eol=lf
